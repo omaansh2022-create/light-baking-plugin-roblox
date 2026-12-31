@@ -1,0 +1,2606 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+	<External>null</External>
+	<External>nil</External>
+	<Item class="Script" referent="RBXA76BC3A0F3BC4B5E92EC0A4BA710A5C9">
+		<Properties>
+			<ProtectedString name="Source"><![CDATA[local CHS = game:GetService("ChangeHistoryService")
+local toolbar = plugin:CreateToolbar("Lightmap Baker Standalone")
+local bakeButton = toolbar:CreateButton("StandaloneBake", "Bake selection (or everything)", "", "Bake")
+local clearButton = toolbar:CreateButton("StandaloneClear", "Remove baked lighting", "", "Clear")
+local saveButton = toolbar:CreateButton("StandaloneSave", "Upload baked textures (selection or everything)", "", "Save textures")
+local settingsButton = toolbar:CreateButton("StandaloneLightSettings", "Lightmap settings", "", "Settings")
+local settings = {
+	{"scale", "Render scale (lower = more detail)", 1, 0.1, 16},
+	{"shadowScale", "Shadow scale (0 = same as render)", 0, 0, 16},
+	{"giSamples", "GI samples (0 = GI off)", 32, 0, 512},
+	{"giStrength", "GI strength", 1, 0, 5},
+	{"giBounces", "GI bounces", 1, 1, 8},
+	{"overlayStrength", "Darkness (0-1)", 0.85, 0, 1},
+	{"blurPasses", "Blur passes", 1, 0, 8},
+	{"sunAngle", "Sun size in degrees (-1 = Sky)", -1, -1, 60},
+	{"sunSamples", "Sun shadow rays", 16, 1, 128},
+	{"vertexSpacing", "Vertex spacing (studs)", 1, 0.25, 8},
+	{"workers", "Workers", 32, 1, 64},
+	{"chunkSize", "Points per job", 64, 1, 256},
+	{"cascadeDetail", "Cascade rays (1 = 8, 2 = 32, 3 = 72)", 1, 1, 3},
+	{"cascadeLevels", "Cascade levels", 3, 1, 4},
+	{"cascadeSpacing", "Cascade probe spacing (studs)", 0.5, 0.25, 4},
+	{"cascadeLength", "Cascade first ray length (studs)", 1, 0.25, 8},
+}
+local widget = plugin:CreateDockWidgetPluginGui("LightmapSettings", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 320, 280, 260, 250))
+widget.Title = "Lightmap Settings"
+local holder = Instance.new("ScrollingFrame")
+holder.Size = UDim2.fromScale(1, 1)
+holder.CanvasSize = UDim2.fromOffset(0, (#settings + 2) * 32)
+holder.Parent = widget
+local values = {}
+for i, s in settings do
+	local key, text, default, low, high = table.unpack(s)
+	values[key] = plugin:GetSetting(key) or default
+	local label = Instance.new("TextLabel")
+	label.Text = text
+	label.Size = UDim2.new(0.68, 0, 0, 28)
+	label.Position = UDim2.fromOffset(0, (i - 1) * 32)
+	label.Parent = holder
+	local box = Instance.new("TextBox")
+	box.Text = tostring(values[key])
+	box.ClearTextOnFocus = false
+	box.Size = UDim2.new(0.28, 0, 0, 28)
+	box.Position = UDim2.new(0.7, 0, 0, (i - 1) * 32)
+	box.Parent = holder
+	box.FocusLost:Connect(function()
+		local number = tonumber(box.Text)
+		if number then
+			number = math.clamp(number, low, high)
+			if key == "giBounces" or key == "giSamples" or key == "blurPasses" or key == "sunSamples" or key == "workers" or key == "chunkSize" or key == "cascadeLevels" or key == "cascadeDetail" then number = math.floor(number) end
+			values[key] = number
+			plugin:SetSetting(key, number)
+		end
+		box.Text = tostring(values[key])
+	end)
+end
+-- checkbox under the number settings
+local useCascades = plugin:GetSetting("radianceCascades") == true
+local cascadeLabel = Instance.new("TextLabel")
+cascadeLabel.Text = "Radiance cascades (bounce light)"
+cascadeLabel.Size = UDim2.new(0.68, 0, 0, 28)
+cascadeLabel.Position = UDim2.fromOffset(0, #settings * 32)
+cascadeLabel.Parent = holder
+local checkbox = Instance.new("TextButton")
+checkbox.Size = UDim2.fromOffset(28, 28)
+checkbox.Position = UDim2.new(0.7, 0, 0, #settings * 32)
+checkbox.Text = if useCascades then "X" else ""
+checkbox.Parent = holder
+checkbox.Activated:Connect(function()
+	useCascades = not useCascades
+	checkbox.Text = if useCascades then "X" else ""
+	plugin:SetSetting("radianceCascades", useCascades)
+end)
+
+local useAdaptive = plugin:GetSetting("adaptiveSun") == true
+local adaptiveLabel = Instance.new("TextLabel")
+adaptiveLabel.Text = "Adaptive sun shadows (fewer rays)"
+adaptiveLabel.Size = UDim2.new(0.68, 0, 0, 28)
+adaptiveLabel.Position = UDim2.fromOffset(0, (#settings + 1) * 32)
+adaptiveLabel.Parent = holder
+local adaptiveBox = Instance.new("TextButton")
+adaptiveBox.Size = UDim2.fromOffset(28, 28)
+adaptiveBox.Position = UDim2.new(0.7, 0, 0, (#settings + 1) * 32)
+adaptiveBox.Text = if useAdaptive then "X" else ""
+adaptiveBox.Parent = holder
+adaptiveBox.Activated:Connect(function()
+	useAdaptive = not useAdaptive
+	adaptiveBox.Text = if useAdaptive then "X" else ""
+	plugin:SetSetting("adaptiveSun", useAdaptive)
+end)
+
+settingsButton.Click:Connect(function()
+	widget.Enabled = not widget.Enabled
+end)
+local busy = false
+
+
+local function clear()
+	for _, item in workspace:GetDescendants() do
+		if item.Name == "Lightmap_Mesh" or item.Name == "Lightmap_Canvas" or item.Name == "Lightmap_Decal" then
+			local part = item.Parent
+			if part and part:IsA("BasePart") then part.LocalTransparencyModifier = 0 end
+			item.Parent = nil
+		end
+	end
+end
+
+local function bake()
+	local lightmap = require(script:WaitForChild("Lightmap"))
+	lightmap.workerParent = script
+	for key, value in values do
+		if key ~= "scale" then lightmap[key] = value end
+	end
+	lightmap.giEnabled = values.giSamples > 0
+	lightmap.radianceCascades = useCascades
+	lightmap.adaptiveSun = useAdaptive
+	clear()
+	local selected = game:GetService("Selection"):Get()
+	local function wanted(part)
+		if #selected == 0 then return true end
+		for _, root in selected do
+			if part == root or part:IsDescendantOf(root) then return true end
+		end
+		return false
+	end
+	local parts, lights = {}, {}
+	for _, item in workspace:GetDescendants() do
+		if item:IsA("BasePart") and wanted(item) and not item:IsA("Terrain") and item.Transparency < 0.5 then
+			local model = item:FindFirstAncestorWhichIsA("Model")
+			if not (model and model:FindFirstChildOfClass("Humanoid")) then
+				table.insert(parts, item)
+			end
+		elseif item:IsA("Light") and item.Enabled and item.Parent:IsA("BasePart") then
+			table.insert(lights, item)
+		end
+	end
+	local start = os.clock()
+	lightmap.renderParts(script, parts, lights, values.scale, "FullLightMap", true)
+	print(`Lightmap done in {os.clock() - start} seconds`)
+end
+
+local function run(name, action)
+	if busy or game:GetService("RunService"):IsRunning() then return end
+	busy = true
+	local recording = CHS:TryBeginRecording(name)
+	local ok, err = pcall(action)
+	if recording then CHS:FinishRecording(recording, Enum.FinishRecordingOperation.Commit) end
+	if not ok then warn("LightmapBaker: " .. tostring(err)) end
+	busy = false
+end
+
+local function save()
+	require(script:WaitForChild("SaveAtlas"))()
+end
+
+bakeButton.Click:Connect(function() run("Bake lightmap", bake) end)
+saveButton.Click:Connect(function() run("Save lightmap textures", save) end)
+clearButton.Click:Connect(function() run("Clear lightmap", clear) end)
+]]></ProtectedString>
+			<bool name="Disabled">false</bool>
+			<Content name="LinkedSource"><null></null></Content>
+			<token name="RunContext">0</token>
+			<string name="ScriptGuid">{EF426057-BD9C-4F56-94A8-34B7ABEF7525}</string>
+			<BinaryString name="AttributesSerialize"></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">LightmapBakerStandalone</string>
+			<BinaryString name="SerializedOverrides"></BinaryString>
+			<int64 name="SourceAssetId">-1</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+		<Item class="ModuleScript" referent="RBX44769C1DBCF542159A0004C982B58852">
+			<Properties>
+				<Content name="LinkedSource"><null></null></Content>
+				<ProtectedString name="Source"><![CDATA[--[[ Created By: Razorboots [[
+
+	This is an entire lighting engine simulated using raycasts and regular diffuse lighting calculations.
+	A tutorial on how to get started can be found here: https://devforum.roblox.com/t/custom-baked-lighting-%E2%80%9Cengine%E2%80%9D/1748754
+	Have fun!
+	
+]]
+
+
+
+
+--# Point
+local lightmap = {}
+
+
+--# Services
+local RunService = game:GetService('RunService')
+local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+
+--# References
+local Lightmap_Quad = script:WaitForChild("Lightmap_Quad")
+local Lightmap_Canvas = script:WaitForChild("Lightmap_Canvas")
+
+
+--# Starter Functions
+local function updateLightmapScales(newScale)
+	lightmap.defaultRenderScale = newScale
+	lightmap.renderScale = lightmap.defaultRenderScale
+	lightmap.halfRenderScale = lightmap.renderScale*1
+	lightmap.doubleRenderScale = lightmap.renderScale*1
+	lightmap.extendedRenderScale = lightmap.doubleRenderScale + (lightmap.renderScale*.6)
+	lightmap.finalRenderScale = (lightmap.renderScale+lightmap.extendedRenderScale)*48
+	lightmap.halfFinalRenderScale = lightmap.finalRenderScale/2
+end
+
+
+--# Variables
+updateLightmapScales(2)
+lightmap.surfaceScale = 0.0001
+lightmap.textureId = "rbxassetid://9300220537"
+
+raydist = 200
+epsilon = 0.02
+sundir = Lighting:GetSunDirection()
+
+lightmap.shadowDarkness = .035
+lightmap.ambientMultiplier = 1.5
+lightmap.shadowColor = Color3.new(0.0823529, 0.0941176, 0.117647)
+lightmap.ambientColor = Color3.new(0.239216, 0.2, 0.168627)
+
+lightmap.maxIterationTime = 0.5 -- If the script execution time goes over this number, then pause. Set this to -1 if you do not want your script to wait if the script to yield.
+lightmap.iterationYieldTime = 0.03 -- Pause time ^
+
+lightmap.canvases = {}
+
+-- Bright areas fade to white: unchanged up to whiteStart, solid white from whiteFull
+lightmap.whiteStart = 1
+lightmap.whiteFull = 2
+
+-- Global illumination
+lightmap.giEnabled = true
+lightmap.giBounces = 1 -- times light bounces: more = brighter corners and interiors, but slower
+lightmap.giSamples = 32 -- rays per point: more = smoother but slower
+lightmap.giDistance = 64 -- how far bounce light travels, in studs
+lightmap.giStrength = 1 -- how strong the bounce light is
+lightmap.giSkyFallback = true -- rays that miss everything pick up ambient light, so missing GI fades instead of speckling
+lightmap.giRetries = 2 -- how many times failed GI samples are recomputed before falling back to inpainting
+
+-- Soft sun shadows
+lightmap.sunAngle = -1 -- diameter of the sun in degrees; -1 = use Sky.SunAngularSize
+lightmap.sunSamples = 16 -- rays across the sun: more = smoother penumbra
+
+
+--# Functions
+local function rayCast(part, origin, direction, distance, ignoreList)
+	local raycastParams = ignoreList
+	local raycastResult = workspace:Raycast(origin, direction * distance, raycastParams)
+
+	return raycastResult
+end
+
+local function calculateSurfaceLighting(origin, norm)
+	local n = norm
+	local l = sundir.Unit
+	local r = (l - n * 2 * l:Dot(n)).Unit
+	local diffuse = lightmap.ambientMultiplier * n:Dot(l)
+	diffuse = math.max(diffuse, lightmap.shadowDarkness)
+	return diffuse
+end
+
+local function calculateLocalSurfaceLighting(part, origin, norm, lightSource, lightSourceParentPart, lightIgnoreList)
+	--origin = origin + (norm*-0.05)
+	local result = rayCast(lightSourceParentPart, origin, (lightSourceParentPart.Position - origin), 1, lightIgnoreList)
+	
+	if result == nil then
+		--[[local distance = (lightSourceParentPart.Position - origin).Magnitude * (1 / lightSource.Brightness )
+		local attenuation = 1 / (1 + 0.09 * distance + 0.032 * (distance * distance))]]
+		
+		local distanceFromLight = (lightSourceParentPart.Position - origin).magnitude
+		local lightDirection = (lightSourceParentPart.Position - origin).Unit
+			
+		local att = math.clamp(1.0 - distanceFromLight/lightSource.Range, 0.0, 1.0);
+
+		local diffuseStrength = math.clamp(norm:Dot(lightDirection), 0.0, 1.0);
+		local diffuseLight = ( lightSource.Brightness * diffuseStrength) * att;
+		
+		return diffuseLight
+	end
+end
+
+local lefts = {
+	[Enum.NormalId.Top] = Vector3.FromNormalId(Enum.NormalId.Left),
+	[Enum.NormalId.Back] = Vector3.FromNormalId(Enum.NormalId.Left),
+	[Enum.NormalId.Right] = Vector3.FromNormalId(Enum.NormalId.Back),
+	[Enum.NormalId.Bottom] = Vector3.FromNormalId(Enum.NormalId.Right),
+	[Enum.NormalId.Front] = Vector3.FromNormalId(Enum.NormalId.Right),
+	[Enum.NormalId.Left] = Vector3.FromNormalId(Enum.NormalId.Front)
+}
+
+function getTopLeft(hit, sid)
+	local lnormal = Vector3.FromNormalId(sid)
+	local cf = hit.CFrame + (hit.CFrame:vectorToWorldSpace(lnormal * (hit.Size/2)));
+	local modi = (sid == Enum.NormalId.Top or sid == Enum.NormalId.Bottom) and -1 or 1;
+	local left = lefts[sid];
+	local up = modi * left:Cross(lnormal);
+	local tlcf = cf + hit.CFrame:vectorToWorldSpace((up + left) * hit.Size/2); 
+	-- returns: corner, 2D size, right vector, down vector, modification number (used for flipping top and bottom values which are special)
+	return tlcf, Vector2.new((left * hit.Size).magnitude, (up * hit.Size).magnitude),
+	hit.CFrame:vectorToWorldSpace(-left),
+	hit.CFrame:vectorToWorldSpace(-up), modi;
+end
+
+function getSurfacePos(pos, ppart, sid, elementSize)
+	local tlc, size, right, down, modi = getTopLeft(ppart, sid);
+
+	-- convert to 2D
+	local relative = pos - tlc.p;
+	local x, y = right:Dot(relative)/size.x, down:Dot(relative)/size.y;
+	x, y = modi < 1 and y or x, modi < 1 and x or y;
+
+	return UDim2.new(x, -elementSize, y, -elementSize)
+end
+
+
+-- cosine-weighted direction around a normal; u and v run from 0 to 1
+local function hemisphereDirection(normal, u, v)
+	local helper = math.abs(normal.Y) < 0.99 and Vector3.yAxis or Vector3.xAxis
+	local tangent = helper:Cross(normal).Unit
+	local bitangent = normal:Cross(tangent)
+	local r = math.sqrt(u)
+	local theta = v * 2 * math.pi
+	return tangent * (r * math.cos(theta)) + bitangent * (r * math.sin(theta)) + normal * math.sqrt(1 - u)
+end
+
+local function calculateBounceLight(position, normal, lightSources, ignoreList, globalShadows)
+	local helper = math.abs(normal.Y) < 0.99 and Vector3.yAxis or Vector3.xAxis
+	local tangent = helper:Cross(normal).Unit
+	local bitangent = normal:Cross(tangent)
+	local toSun = sundir.Unit
+	local total = Vector3.zero
+	local bounces = math.max(lightmap.giBounces or 1, 1)
+
+	-- the light arriving straight at a surface that a ray hit
+	local function directAt(hit, hitPosition)
+			local light = Vector3.zero
+
+			local facingSun = hit.Normal:Dot(toSun)
+			if globalShadows and facingSun > 0 and not workspace:Raycast(hitPosition, toSun * raydist, ignoreList) then
+				light += Vector3.one * facingSun
+			end
+
+			for _, source in pairs(lightSources or {}) do
+				if (source.Parent.Position - hitPosition).Magnitude <= source.Range then
+					local diffuse = calculateLocalSurfaceLighting(nil, hitPosition, hit.Normal, source, source.Parent, ignoreList)
+					if diffuse then
+						light += Vector3.new(source.Color.R, source.Color.G, source.Color.B) * diffuse
+					end
+				end
+			end
+
+		return light
+	end
+
+	for i = 1, lightmap.giSamples do
+		-- evenly spread, cosine-weighted directions over the hemisphere
+		local r = math.sqrt((i - 0.5) / lightmap.giSamples)
+		local theta = i * 2.39996323
+		local direction = tangent * (r * math.cos(theta)) + bitangent * (r * math.sin(theta)) + normal * math.sqrt(1 - r * r)
+		local origin = position
+		local carried = Vector3.one -- tint picked up from the surfaces along the path
+
+		-- follow one path per sample, so cost grows evenly with each extra bounce
+		for depth = 1, bounces do
+			local hit = workspace:Raycast(origin, direction * lightmap.giDistance, ignoreList)
+			if not hit then
+				-- rays that escape into the sky pick up ambient light instead of
+				-- nothing, so open areas fade smoothly instead of speckling black
+				if lightmap.giSkyFallback then
+					total += carried * Vector3.new(lightmap.ambientColor.R, lightmap.ambientColor.G, lightmap.ambientColor.B) * lightmap.ambientMultiplier
+				end
+				break
+			end
+
+			origin = hit.Position + hit.Normal * epsilon
+			-- the surface that was hit tints the light it reflects
+			local color = hit.Instance.Color
+			carried *= Vector3.new(color.R, color.G, color.B)
+			total += carried * directAt(hit, origin)
+
+			if depth < bounces then
+				-- fixed sequence, not random numbers, so neighbouring points agree
+				direction = hemisphereDirection(hit.Normal, (i * 0.7548776662 + depth * 0.5698402910) % 1, (i * 0.5698402910 + depth * 0.7548776662) % 1)
+			end
+		end
+	end
+
+	return total / lightmap.giSamples * lightmap.giStrength
+end
+
+local function createLightMapPointFromInfo(lightMapPointInfo, canvas, ppart)
+	if lightMapPointInfo then
+		local quad = Lightmap_Quad:Clone()
+		quad.Size = UDim2.new(0, lightmap.finalRenderScale, 0, lightmap.finalRenderScale)
+		quad.Position = getSurfacePos(lightMapPointInfo[1].CFrame.p, ppart, canvas.Face, lightmap.halfFinalRenderScale)
+		quad.ImageColor3 = Color3.new(lightMapPointInfo[2].Color3.R/canvas.Brightness, lightMapPointInfo[2].Color3.G/canvas.Brightness, lightMapPointInfo[2].Color3.B/canvas.Brightness)
+		quad.ImageTransparency = lightMapPointInfo[2].Transparency
+		quad.Image = lightmap.textureId
+		quad.Parent = canvas
+	end
+end
+
+local function createLightMapPoint(rayPoint, surfaceNormal)
+	local lightmapPoint = {
+		CFrame = CFrame.new(rayPoint.Position, rayPoint.Position + (surfaceNormal*lightmap.surfaceScale)) * CFrame.Angles(math.rad(-90), 0, 0),
+		Color = Color3.new(),
+		Transparency = 1
+	}
+	local decal = {
+		Color3 = Color3.new(0, 0, 0),
+		Transparency = 0
+	}
+
+	return lightmapPoint, decal
+end
+
+-- the sun is a disc, not a point: cast rays across it and return the visible share
+local function sunVisibility(origin, ignoreList)
+	local toSun = sundir.Unit
+	local spread = math.tan(math.rad(math.max(lightmap.sunAngle or 0, 0)) / 2)
+	local count = if spread > 0 then math.max(lightmap.sunSamples or 16, 1) else 1
+	local helper = math.abs(toSun.Y) < 0.99 and Vector3.yAxis or Vector3.xAxis
+	local tangent = helper:Cross(toSun).Unit
+	local bitangent = toSun:Cross(tangent)
+	local visible = 0
+	-- adaptive: 4 rays round the rim of the sun first. If they agree, the point is
+	-- taken as fully lit or fully shadowed; only shadow edges get the full count
+	if lightmap.adaptiveSun and count > 4 then
+		local open = 0
+		for i = 0, 3 do
+			local theta = i * math.pi / 2 + math.pi / 4
+			local direction = (toSun + tangent * (spread * math.cos(theta)) + bitangent * (spread * math.sin(theta))).Unit
+			if not workspace:Raycast(origin, direction * raydist, ignoreList) then
+				open += 1
+			end
+		end
+		if open == 0 or open == 4 then
+			return open / 4
+		end
+	end
+	for i = 1, count do
+		local direction = toSun
+		if spread > 0 then
+			local r = math.sqrt((i - 0.5) / count) * spread
+			local theta = i * 2.39996323
+			direction = (toSun + tangent * (r * math.cos(theta)) + bitangent * (r * math.sin(theta))).Unit
+		end
+		if not workspace:Raycast(origin, direction * raydist, ignoreList) then
+			visible += 1
+		end
+	end
+	return visible / count
+end
+
+local function renderMapPoint(renderType, renderGlobalShadows, part, rayPoint, surfaceNormal, diffuseColor, lightSources, lightIgnoreList)
+	local raycastResult = nil
+	local visibility = 1
+	if renderGlobalShadows == true then
+		visibility = sunVisibility(rayPoint.Position + (surfaceNormal*epsilon), lightIgnoreList)
+		-- the other render types only know "in shadow" or "lit"
+		if visibility == 0 or (renderType ~= "FullLightMap" and visibility < 0.5) then
+			raycastResult = true
+		end
+	end
+	
+	local lightmapPoint = nil
+	local decal = nil
+	local inShadow = false
+
+	-- total light arriving here: the sun plus every unblocked local light
+	local brightness = 0
+	if renderGlobalShadows then
+		brightness = math.max(lightmap.ambientMultiplier * surfaceNormal:Dot(sundir.Unit), 0) * visibility
+	end
+	
+	if renderType == "FullLightMap" then
+		lightmapPoint, decal = createLightMapPoint(rayPoint, surfaceNormal)
+	end
+
+	if raycastResult then
+		if renderType == "OnlyShadow" or renderType == "Shadows+AllLights" then
+			lightmapPoint, decal = createLightMapPoint(rayPoint, surfaceNormal)
+		end
+		inShadow = true
+		decal.Transparency = lightmap.shadowDarkness
+		decal.Color3 = lightmap.shadowColor
+	else
+		if renderType == "FullLightMap" then
+			-- partly visible sun gives the soft edge (penumbra)
+			decal.Transparency = lightmap.shadowDarkness + (diffuseColor - lightmap.shadowDarkness) * visibility
+			decal.Color3 = lightmap.shadowColor:Lerp(lightmap.ambientColor, visibility)
+		end
+	end
+	
+	if renderGlobalShadows == false then
+		if renderType == "FullLightMap" or renderType == "Shadows+AllLights" then
+			if decal ~= nil then
+				decal.Transparency = lightmap.shadowDarkness
+				decal.Color3 = lightmap.shadowColor
+			end
+		end
+	end
+	
+	if renderType == "OnlyShadow" and inShadow == true and renderGlobalShadows == true then
+		if decal then
+			decal.Transparency = math.min(decal.Transparency, 0.9)
+		end
+		return {lightmapPoint, decal}
+	end
+	
+	if renderType == "OnlyShadow" and inShadow == false and renderGlobalShadows == true then
+		if decal then
+			decal.Transparency = math.min(decal.Transparency, 0.9)
+		end
+		return {lightmapPoint, decal}
+	end
+	
+	if lightSources~= nil and #lightSources > 0 then
+		for _, lightSource in pairs(lightSources) do
+			if (rayPoint.Position - lightSource.Parent.Position).Magnitude <= lightSource.Range then
+				if renderType == "Shadows+AllLights" then
+					if inShadow == false then
+						inShadow = true
+						if renderGlobalShadows == false then
+							lightmapPoint, decal = createLightMapPoint(rayPoint, surfaceNormal)
+							decal.Transparency = lightmap.shadowDarkness
+							decal.Color3 = lightmap.shadowColor
+						end
+					end
+				end
+				
+				
+				if renderType == "FullLightMap" or renderType == "Shadows+AllLights" then
+					local localDiffuse = calculateLocalSurfaceLighting(part, rayPoint.Position + (surfaceNormal*epsilon), surfaceNormal, lightSource, lightSource.Parent, lightIgnoreList)
+					if localDiffuse and decal then		
+						
+						if renderType == "Shadows+AllLights" then
+							if inShadow == false then
+								inShadow = true
+								if renderGlobalShadows == true then
+									lightmapPoint, decal = createLightMapPoint(rayPoint, surfaceNormal)
+									decal.Color3 = Color3.new(decal.Color3.R + math.min(lightSource.Color.R, (lightSource.Color.R)*localDiffuse), decal.Color3.G + math.min(lightSource.Color.G, (lightSource.Color.G)*localDiffuse), decal.Color3.B + math.min(lightSource.Color.B, (lightSource.Color.B)*localDiffuse))
+									decal.Transparency = localDiffuse
+								end
+							end
+						end
+						
+						--localDiffuse = math.clamp(localDiffuse, 0.005, 0.8)
+						
+						decal.Color3 = Color3.new(decal.Color3.R + math.min(lightSource.Color.R, (lightSource.Color.R) * localDiffuse), decal.Color3.G + math.min(lightSource.Color.G, (lightSource.Color.G) * localDiffuse), decal.Color3.B + math.min(lightSource.Color.B, (lightSource.Color.B) * localDiffuse))
+						decal.Transparency += localDiffuse
+						brightness += localDiffuse
+					end
+					
+				elseif renderType == "OnlyShadow" then
+					local localOrigin = rayPoint.Position + (surfaceNormal*epsilon)
+					if rayCast(lightSource.Parent, localOrigin, (lightSource.Parent.Position - localOrigin), 1, lightIgnoreList) ~= nil then
+						if inShadow == false and decal == nil then
+							inShadow = true
+							lightmapPoint, decal = createLightMapPoint(rayPoint, surfaceNormal)
+							decal.Transparency = lightmap.shadowDarkness
+							decal.Color3 = lightmap.shadowColor
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+	
+	if decal then
+		decal.Transparency = math.min(decal.Transparency, 0.9)
+
+		if lightmap.giEnabled then
+			local bounce = calculateBounceLight(rayPoint.Position + (surfaceNormal*epsilon), surfaceNormal, lightSources, lightIgnoreList, renderGlobalShadows)
+			local amount = math.min(math.max(bounce.X, bounce.Y, bounce.Z), 1)
+			if amount > 0 then
+				local tint = bounce / math.max(bounce.X, bounce.Y, bounce.Z)
+				decal.Color3 = decal.Color3:Lerp(Color3.new(tint.X, tint.Y, tint.Z), amount)
+				decal.Transparency += (0.9 - decal.Transparency) * amount
+			end
+		end
+	end
+	--decal.Color3 = Color3.new(math.min(decal.Color3.R, lightmap.ambientColor.R), math.min(decal.Color3.G, lightmap.ambientColor.G), math.min(decal.Color3.B, lightmap.ambientColor.B))
+	
+	return {lightmapPoint, decal, brightness}
+end
+
+local function renderMapSurfaceParallel(mainScript, part, iterationScales, xyzFactors, relativePartOrigin, surfaceNormal, diffuseColor, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	for xCoord = lightmap.renderScale, iterationScales[1], lightmap.renderScale do
+		-- runs serially: moving a running script into an Actor breaks ConnectParallel
+		
+		local bindable = Instance.new("BindableEvent")
+		bindable.Parent = mainScript
+		local coords = {}
+
+		local startT = tick()
+
+		bindable.Event:Connect(function()
+			for zCoord = lightmap.renderScale, iterationScales[2], lightmap.renderScale do	
+				if lightmap.maxIterationTime ~= -1 then
+					if tick() - startT > lightmap.maxIterationTime then wait(lightmap.iterationYieldTime) startT = tick() end
+				end
+				
+				local vals = {0, 0, 0}
+				for i, factor in pairs(xyzFactors) do
+					if factor == "x" then
+						vals[i] = xCoord
+					elseif factor == "z" then
+						vals[i] = zCoord
+					end
+				end
+				
+				--local rayPoint = relativePartOrigin * CFrame.new(xCoord, 0, zCoord)
+				local rayPoint = relativePartOrigin * CFrame.new(vals[1], vals[2], vals[3])
+				coords[tostring(zCoord)] = {}
+				local lightMapPointInfo = renderMapPoint(renderType, renderGlobalShadows, part, rayPoint, surfaceNormal, diffuseColor, lightSources, lightIgnoreList)
+				coords[tostring(zCoord)].lightMapPointInfo = lightMapPointInfo
+			end
+
+			
+
+			for zCoord = lightmap.renderScale, iterationScales[2], lightmap.renderScale do	
+				if coords[tostring(zCoord)].lightMapPointInfo ~= nil then
+					if coords[tostring(zCoord)].lightMapPointInfo[1] ~= nil then
+						createLightMapPointFromInfo(coords[tostring(zCoord)].lightMapPointInfo, canvas, part)
+
+						
+						bindable:Destroy()
+					end
+				end
+			end
+
+			RunService.Stepped:Wait()
+		end)
+
+		bindable:Fire()
+	end
+end
+
+
+--# Surface Functions
+function lightmap.renderTopMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	updateLightmapScales(renderScale)
+
+	local size = Vector3.new(part.Size.X + lightmap.doubleRenderScale, part.Size.Y, part.Size.Z + lightmap.doubleRenderScale)
+	local originPoint = part.CFrame * CFrame.new(size.X/2, size.Y/2, size.Z/2)
+	local surfaceNormal = ((part.CFrame * CFrame.new(0, 1, 0)).Position - part.CFrame.Position).Unit
+	local surfaceSize = Vector3.new(lightmap.renderScale+lightmap.extendedRenderScale, lightmap.surfaceScale, lightmap.renderScale+lightmap.extendedRenderScale)
+	local relativePartOrigin = part.CFrame * CFrame.new(-size.X/2 - lightmap.halfRenderScale, size.Y/2, -size.Z/2 - lightmap.halfRenderScale)
+	
+	local diffuseColor = 0
+	if renderGlobalShadows == nil and renderGlobalShadows ~= false then renderGlobalShadows = true end
+	renderType = renderType or "FullLightMap"
+	if renderType == "FullLightMap" then
+		diffuseColor = calculateSurfaceLighting(originPoint, surfaceNormal)
+	end
+
+	renderMapSurfaceParallel(mainScript, part, {size.X, size.Z}, {"x", nil, "z"}, relativePartOrigin, surfaceNormal, diffuseColor, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	canvas.Parent = part
+end
+
+function lightmap.renderBottomMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	updateLightmapScales(renderScale)
+
+	local size = Vector3.new(part.Size.X + lightmap.doubleRenderScale, part.Size.Y, part.Size.Z + lightmap.doubleRenderScale)
+	local originPoint = part.CFrame * CFrame.new(size.X/2, -size.Y/2, size.Z/2)
+	local surfaceNormal = ((part.CFrame * CFrame.new(0, -1, 0)).Position - part.CFrame.Position).Unit
+	local surfaceSize = Vector3.new(lightmap.renderScale+lightmap.extendedRenderScale, lightmap.surfaceScale, lightmap.renderScale+lightmap.extendedRenderScale)
+	local relativePartOrigin = part.CFrame * CFrame.new(-size.X/2 - lightmap.halfRenderScale, -size.Y/2, -size.Z/2 - lightmap.halfRenderScale)
+	
+	local diffuseColor = 0
+	if renderGlobalShadows == nil and renderGlobalShadows ~= false then renderGlobalShadows = true end
+	renderType = renderType or "FullLightMap"
+	if renderType == "FullLightMap" then
+		diffuseColor = calculateSurfaceLighting(originPoint, surfaceNormal)
+	end
+
+	renderMapSurfaceParallel(mainScript, part, {size.X, size.Z}, {"x", nil, "z"}, relativePartOrigin, surfaceNormal, diffuseColor, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	canvas.Parent = part
+end
+
+function lightmap.renderFrontMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	updateLightmapScales(renderScale)
+
+	local size = Vector3.new(part.Size.X + lightmap.doubleRenderScale, part.Size.Y + lightmap.doubleRenderScale, part.Size.Z)
+	local originPoint = part.CFrame * CFrame.new(size.X/2, size.Y/2, -size.Z/2)
+	local surfaceNormal = ((part.CFrame * CFrame.new(0, 0, -1)).Position - part.CFrame.Position).Unit
+	--local surfaceSize = Vector3.new(lightmap.renderScale+lightmap.extendedRenderScale, lightmap.renderScale+lightmap.extendedRenderScale, lightmap.surfaceScale)
+	local relativePartOrigin = part.CFrame * CFrame.new(-size.X/2 - lightmap.halfRenderScale, -size.Y/2 - lightmap.halfRenderScale, -size.Z/2)
+	
+	local diffuseColor = 0
+	if renderGlobalShadows == nil and renderGlobalShadows ~= false then renderGlobalShadows = true end
+	renderType = renderType or "FullLightMap"
+	if renderType == "FullLightMap" then
+		diffuseColor = calculateSurfaceLighting(originPoint, surfaceNormal)
+	end
+	
+	renderMapSurfaceParallel(mainScript, part, {size.X, size.Y}, {"x", "z", nil}, relativePartOrigin, surfaceNormal, diffuseColor, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	canvas.Parent = part
+end
+
+function lightmap.renderBackMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	updateLightmapScales(renderScale)
+	
+	local size = Vector3.new(part.Size.X + lightmap.doubleRenderScale, part.Size.Y + lightmap.doubleRenderScale, part.Size.Z)
+	local originPoint = part.CFrame * CFrame.new(size.X/2, size.Y/2, size.Z/2)
+	local surfaceNormal = ((part.CFrame * CFrame.new(0, 0, 1)).Position - part.CFrame.Position).Unit
+	--local surfaceSize = Vector3.new(lightmap.renderScale+lightmap.extendedRenderScale, lightmap.renderScale+lightmap.extendedRenderScale, lightmap.surfaceScale)
+	local relativePartOrigin = part.CFrame * CFrame.new(-size.X/2 - lightmap.halfRenderScale, -size.Y/2 - lightmap.halfRenderScale, size.Z/2)
+	
+	local diffuseColor = 0
+	if renderGlobalShadows == nil and renderGlobalShadows ~= false then renderGlobalShadows = true end
+	renderType = renderType or "FullLightMap"
+	if renderType == "FullLightMap" then
+		diffuseColor = calculateSurfaceLighting(originPoint, surfaceNormal)
+	end
+
+	renderMapSurfaceParallel(mainScript, part, {size.X, size.Y}, {"x", "z", nil}, relativePartOrigin, surfaceNormal, diffuseColor, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	canvas.Parent = part
+end
+
+function lightmap.renderRightMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	updateLightmapScales(renderScale)
+	
+	local size = Vector3.new(part.Size.X, part.Size.Y + lightmap.doubleRenderScale, part.Size.Z + lightmap.doubleRenderScale)
+	local originPoint = part.CFrame * CFrame.new(size.X/2, size.Y/2, size.Z/2)
+	local surfaceNormal = ((part.CFrame * CFrame.new(1, 0, 0)).Position - part.CFrame.Position).Unit
+	--local surfaceSize = Vector3.new(lightmap.surfaceScale, lightmap.renderScale+lightmap.extendedRenderScale, lightmap.renderScale+lightmap.extendedRenderScale)
+	local relativePartOrigin = part.CFrame * CFrame.new(size.X/2, -size.Y/2 - lightmap.halfRenderScale, -size.Z/2 - lightmap.halfRenderScale)
+	
+	local diffuseColor = 0
+	if renderGlobalShadows == nil and renderGlobalShadows ~= false then renderGlobalShadows = true end
+	renderType = renderType or "FullLightMap"
+	if renderType == "FullLightMap" then
+		diffuseColor = calculateSurfaceLighting(originPoint, surfaceNormal)
+	end
+	
+	renderMapSurfaceParallel(mainScript, part, {size.Y, size.Z}, {0, "x", "z"}, relativePartOrigin, surfaceNormal, diffuseColor, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	canvas.Parent = part
+end
+
+function lightmap.renderLeftMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	updateLightmapScales(renderScale)
+	
+	local size = Vector3.new(part.Size.X, part.Size.Y + lightmap.doubleRenderScale, part.Size.Z + lightmap.doubleRenderScale)
+	local originPoint = part.CFrame * CFrame.new(size.X/2, size.Y/2, size.Z/2)
+	local surfaceNormal = ((part.CFrame * CFrame.new(-1, 0, 0)).Position - part.CFrame.Position).Unit
+	local surfaceSize = Vector3.new(lightmap.surfaceScale, lightmap.renderScale+lightmap.extendedRenderScale, lightmap.renderScale+lightmap.extendedRenderScale)
+	local relativePartOrigin = part.CFrame * CFrame.new(-size.X/2, -size.Y/2 - lightmap.halfRenderScale, -size.Z/2 - lightmap.halfRenderScale)
+	
+	local diffuseColor = 0
+	if renderGlobalShadows == nil and renderGlobalShadows ~= false then renderGlobalShadows = true end
+	renderType = renderType or "FullLightMap"
+	if renderType == "FullLightMap" then
+		diffuseColor = calculateSurfaceLighting(originPoint, surfaceNormal)
+	end
+	
+	renderMapSurfaceParallel(mainScript, part, {size.Y, size.Z}, {0, "x", "z"}, relativePartOrigin, surfaceNormal, diffuseColor, lightSources, renderScale, renderType, renderGlobalShadows, lightIgnoreList, canvas)
+	canvas.Parent = part
+end
+
+
+--# Execute
+function getLightmapCanvas(part, surfaceName)
+	if surfaceName == "Top" then 
+		surfaceName = Enum.NormalId.Top
+	elseif surfaceName == "Bottom" then 
+		surfaceName = Enum.NormalId.Bottom
+	elseif surfaceName == "Right" then 
+		surfaceName = Enum.NormalId.Right
+	elseif surfaceName == "Left" then 
+		surfaceName = Enum.NormalId.Left
+	elseif surfaceName == "Front" then 
+		surfaceName = Enum.NormalId.Front
+	elseif surfaceName == "Back" then 
+		surfaceName = Enum.NormalId.Back
+	end
+	
+	for _, surface in pairs(part:GetChildren()) do
+		if surface:IsA("SurfaceGui") then
+			if surface.Name == "Lightmap_Canvas" and surface.Face == surfaceName then 
+				if #surface:GetChildren() > 0 then surface:ClearAllChildren() end
+				return surface 
+			end
+		end
+	end
+	
+	local canvas = Lightmap_Canvas:Clone()
+	canvas.Face = surfaceName
+	table.insert(lightmap.canvases, canvas)
+	return canvas
+end
+
+function lightmap.renderAllSurfaces(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows)
+	lightmap.renderScale = renderScale or lightmap.defaultRenderScale
+	local lightIgnoreList = {}
+	for _, lightSource in pairs(lightSources) do
+		table.insert(lightIgnoreList, lightSource.Parent)
+	end
+	
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterDescendantsInstances = lightIgnoreList
+	raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
+	
+	if part:IsA("BasePart") then
+		lightmap.renderTopMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Top"))
+		lightmap.renderBottomMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Bottom"))
+		lightmap.renderRightMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Right"))
+		lightmap.renderLeftMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Left"))
+		lightmap.renderFrontMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Front"))
+		lightmap.renderBackMap(mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Back"))
+	end
+	
+	for _, subPart in pairs(part:GetDescendants()) do
+		if subPart:IsA("BasePart") then
+			lightmap.renderTopMap(mainScript, subPart, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Top"))
+			lightmap.renderBottomMap(mainScript, subPart, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Bottom"))
+			lightmap.renderRightMap(mainScript, subPart, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Right"))
+			lightmap.renderLeftMap(mainScript, subPart, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Left"))
+			lightmap.renderFrontMap(mainScript, subPart, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Front"))
+			lightmap.renderBackMap(mainScript, subPart, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, "Back"))
+		end
+	end
+end
+
+function lightmap.renderSpecificSurfaces(mainScript, surfaces, part, lightSources, renderScale, renderType, renderGlobalShadows)
+	local lightIgnoreList = {}
+	for _, lightSource in pairs(lightSources) do
+		table.insert(lightIgnoreList, lightSource.Parent)
+	end
+	
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterDescendantsInstances = lightIgnoreList
+	raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
+	
+	if part:IsA("BasePart") then
+		for _, surface in pairs(surfaces) do
+			lightmap["render"..surface.."Map"](mainScript, part, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, surface))
+		end
+	end
+	
+	for _, subPart in pairs(part:GetDescendants()) do
+		if subPart:IsA("BasePart") then
+			for _, surface in pairs(surfaces) do
+				lightmap["render"..surface.."Map"](mainScript, subPart, lightSources, renderScale, renderType, renderGlobalShadows, raycastParams, getLightmapCanvas(part, surface))
+			end
+		end
+	end
+end
+
+-- Bakes every face of each part into one smooth image per face (client only)
+local AssetService = game:GetService("AssetService")
+lightmap.overlayStrength = 0.85 -- how dark the lightmap can get (0 to 1)
+lightmap.blurPasses = 1 -- softens shadow edges and noise
+
+-- Non-block shapes and meshes are baked into vertex colours
+local Geometry = require(script:WaitForChild("Geometry"))
+lightmap.vertexSpacing = 1 -- studs between lit vertices (smaller = sharper shadows, slower)
+lightmap.maxTriangles = 20000 -- per mesh
+lightmap.baked = {} -- overlay meshes
+lightmap.hidden = {} -- originals hidden behind them
+
+-- Multicore: the lighting math runs on Parallel Luau workers, one per Actor.
+-- Roblox decides how many CPU threads actually run them.
+lightmap.workers = 8
+lightmap.chunkSize = 16 -- points sent to a worker at a time
+
+-- Memory limits: lower these if Studio still runs out
+lightmap.maxPixelsAtOnce = 200000 -- total size of the faces being baked together
+lightmap.maxProbes = 10000 -- cascade probes each worker keeps before starting over
+
+-- must run serially: filter lists cannot be set in parallel
+function lightmap.makeParams(job)
+	sundir = Lighting:GetSunDirection()
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = job.ignore
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local overlap
+	if job.coverPart then
+		overlap = OverlapParams.new()
+		overlap.FilterType = Enum.RaycastFilterType.Exclude
+		overlap.FilterDescendantsInstances = {job.coverPart, table.unpack(job.ignore)}
+	end
+
+	return rayParams, overlap
+end
+
+-- the query above only compares bounding boxes, so test the real shape
+local function insideShape(part, point)
+	local p = part.CFrame:PointToObjectSpace(point)
+	local h = part.Size / 2
+	if part:IsA("Part") and part.Shape == Enum.PartType.Ball then
+		return p.Magnitude < math.min(h.X, h.Y, h.Z)
+	end
+	if math.abs(p.X) >= h.X or math.abs(p.Y) >= h.Y or math.abs(p.Z) >= h.Z then return false end
+	if part:IsA("Part") and part.Shape == Enum.PartType.Cylinder then
+		return Vector2.new(p.Y, p.Z).Magnitude < math.min(h.Y, h.Z)
+	elseif part:IsA("WedgePart") or (part:IsA("Part") and part.Shape == Enum.PartType.Wedge) then
+		return p.Y / h.Y < p.Z / h.Z
+	elseif part:IsA("CornerWedgePart") or (part:IsA("Part") and part.Shape == Enum.PartType.CornerWedge) then
+		return p.Y / h.Y < p.X / h.X and p.Y / h.Y < -p.Z / h.Z
+	end
+	return true
+end
+
+local Cascades = require(script:WaitForChild("Cascades"))
+
+-- runs in parallel, so it must not change any instance
+function lightmap.computeSamples(job, rayParams, overlap)
+	local results = {}
+	-- each worker keeps its own probe cache for one bake. Probes sit at fixed world
+	-- positions, so different workers get the same values where parts meet
+	local gi
+	if job.cascade then
+		local cache = lightmap.cascadeCache
+		-- probes sit at fixed positions, so dropping the cache changes nothing but speed
+		if not cache or cache.id ~= job.cascade.id or (cache.gi.count or 0) > lightmap.maxProbes then
+			cache = {id = job.cascade.id, gi = Cascades.new(table.clone(job.cascade))}
+			lightmap.cascadeCache = cache
+		end
+		gi = cache.gi
+		gi.options.params = rayParams
+	end
+	for i, position in job.points do
+		local normal = job.normals[i]
+		-- skip points buried in a solid part. Meshes and unions don't count: their
+		-- collision shape can fill hollows and leave white patches
+		local buried = false
+		if overlap then
+			for _, other in workspace:GetPartBoundsInRadius(position + normal * 0.05, 0.01, overlap) do
+				if (other:IsA("Part") or other:IsA("WedgePart") or other:IsA("CornerWedgePart"))
+					and other.Transparency < 0.5 and not other:FindFirstChildWhichIsA("DataModelMesh")
+					and insideShape(other, position + normal * 0.05) then
+					buried = true
+					break
+				end
+			end
+		end
+		if buried then
+			results[i] = false
+			continue
+		end
+		if job.bounceOnly and gi then
+			local light = gi:sample(position, normal)
+			results[i] = if light then {light.X, light.Y, light.Z} else false
+			continue
+		end
+		if job.bounceOnly then
+			local bounce = calculateBounceLight(position + normal * epsilon, normal, job.lights, rayParams, job.globalShadows)
+			results[i] = {bounce.X, bounce.Y, bounce.Z}
+			continue
+		end
+		local info = renderMapPoint(job.renderType, job.globalShadows, nil, CFrame.new(position), normal, calculateSurfaceLighting(position, normal), job.lights, rayParams)
+		local decal = info[2]
+		if decal then
+			local c = decal.Color3
+			local a = (1 - math.clamp(decal.Transparency, 0, 1)) * lightmap.overlayStrength
+			results[i] = {math.clamp(c.R, 0, 1), math.clamp(c.G, 0, 1), math.clamp(c.B, 0, 1), a, info[3]}
+		else
+			results[i] = {0, 0, 0, 0}
+		end
+	end
+	return results
+end
+
+-- image right/down directions of a Decal on each face, measured in Studio
+local DECAL_AXES = {
+	Front = {Vector3.new(-1, 0, 0), Vector3.new(0, -1, 0)},
+	Back = {Vector3.new(1, 0, 0), Vector3.new(0, -1, 0)},
+	Right = {Vector3.new(0, 0, -1), Vector3.new(0, -1, 0)},
+	Left = {Vector3.new(0, 0, 1), Vector3.new(0, -1, 0)},
+	Top = {Vector3.new(-1, 0, 0), Vector3.new(0, 0, -1)},
+	Bottom = {Vector3.new(1, 0, 0), Vector3.new(0, 0, -1)},
+}
+local SIX = {"Top", "Bottom", "Right", "Left", "Front", "Back"}
+local SHAPE_FACES = {
+	Block = SIX, Ball = SIX, Cylinder = SIX,
+	Wedge = {"Front", "Back", "Right", "Left", "Bottom"}, -- Front is the slope
+	CornerWedge = {"Left", "Back", "Right", "Front", "Bottom"}, -- Left and Back are the slopes
+}
+
+local function shapeOf(part)
+	if part:FindFirstChildWhichIsA("DataModelMesh") then return nil end
+	if part:IsA("WedgePart") then return "Wedge" end
+	if part:IsA("CornerWedgePart") then return "CornerWedge" end
+	if part:IsA("Part") or part:IsA("SpawnLocation") or part:IsA("Seat") then return part.Shape.Name end
+	return nil
+end
+
+-- how Roblox stretches a decal over balls and cylinders, measured in Studio:
+-- image distance from the centre (0 to 1) -> tangent of the angle on the surface
+local CURVE = {[0] = 0, 0.238, 0.463, 0.728, 1}
+local function curve(s)
+	local a = math.abs(s) * 4
+	local i = math.min(math.floor(a), 3) -- the last step also covers the blur margin
+	return math.sign(s) * (CURVE[i] + (CURVE[i + 1] - CURVE[i]) * (a - i))
+end
+
+-- local position and normal under image point (u, v), or nil if off the shape
+local function surfacePoint(shape, size, faceName, u, v)
+	local n = Vector3.FromNormalId(Enum.NormalId[faceName])
+	local right, down = DECAL_AXES[faceName][1], DECAL_AXES[faceName][2]
+	local h = size / 2
+	-- on balls and cylinders the Bottom image is turned 180 degrees compared with a block
+	if faceName == "Bottom" and (shape == "Ball" or shape == "Cylinder") then
+		right, down = -right, -down
+	end
+
+	if shape == "Ball" then
+		local dir = (n + right * curve(2 * u - 1) + down * curve(2 * v - 1)).Unit
+		return dir * math.min(h.X, h.Y, h.Z), dir
+	end
+
+	if shape == "Cylinder" then
+		local r = math.min(h.Y, h.Z)
+		if n.X ~= 0 then
+			local q = right * ((u - 0.5) * 2 * r) + down * ((v - 0.5) * 2 * r)
+			if q.Magnitude > r then return nil end
+			return n * h.X + q, n
+		end
+		local a = math.atan(curve(2 * v - 1))
+		local radial = n * math.cos(a) + down * math.sin(a)
+		return right * ((u - 0.5) * size.X) + radial * r, radial
+	end
+
+	local q = n * h + right * ((u - 0.5) * math.abs(right:Dot(size))) + down * ((v - 0.5) * math.abs(down:Dot(size)))
+	local x, y, z = q.X / h.X, q.Y / h.Y, q.Z / h.Z
+
+	if shape == "Wedge" then
+		if faceName == "Front" then
+			return Vector3.new(q.X, q.Y, y * h.Z), Vector3.new(0, size.Z, -size.Y).Unit
+		end
+		if n.X ~= 0 and y > z then return nil end
+	elseif shape == "CornerWedge" then
+		if faceName == "Left" then
+			if z > -y then return nil end
+			return Vector3.new(y * h.X, q.Y, q.Z), Vector3.new(-size.Y, size.X, 0).Unit
+		elseif faceName == "Back" then
+			if y > x then return nil end
+			return Vector3.new(q.X, q.Y, -y * h.Z), Vector3.new(0, size.Z, size.Y).Unit
+		elseif faceName == "Right" and y > -z then
+			return nil
+		elseif faceName == "Front" and y > x then
+			return nil
+		end
+	end
+	return q, n
+end
+
+-- length on the surface that the image covers in each direction
+local function decalExtent(shape, size, faceName)
+	local right, down = DECAL_AXES[faceName][1], DECAL_AXES[faceName][2]
+	local across, along = math.abs(right:Dot(size)), math.abs(down:Dot(size))
+	if shape == "Ball" then
+		across = math.pi / 4 * math.min(size.X, size.Y, size.Z)
+		along = across
+	elseif shape == "Cylinder" and faceName ~= "Left" and faceName ~= "Right" then
+		along = math.pi / 4 * math.min(size.Y, size.Z)
+	elseif shape == "Wedge" and faceName == "Front" then
+		along = math.sqrt(size.Y ^ 2 + size.Z ^ 2)
+	end
+	return across, along
+end
+
+local function startWorkers()
+	local folder = Instance.new("Folder")
+	folder.Name = "LightmapWorkers"
+	local reply = Instance.new("BindableEvent")
+	reply.Parent = folder
+
+	local actors = {}
+	for i = 1, lightmap.workers do
+		local actor = Instance.new("Actor")
+		local worker = script.Worker:Clone()
+		local link = Instance.new("ObjectValue")
+		link.Name = "Module"
+		link.Value = script
+		link.Parent = worker
+		if lightmap.workerParent then worker.RunContext = Enum.RunContext.Plugin end -- lets clones run in the editor
+		worker.Disabled = false
+		worker.Parent = actor
+		actor.Parent = folder
+		actors[i] = actor
+	end
+	folder.Parent = lightmap.workerParent or ReplicatedStorage -- plugins run workers inside themselves
+
+	local started = os.clock()
+	for _, actor in actors do
+		while not actor:GetAttribute("Ready") do
+			if os.clock() - started > 5 then
+				folder:Destroy()
+				warn("Lightmap: workers did not start, baking on ONE core")
+				return {
+					compute = function(base, points, normals)
+						local job = table.clone(base)
+						local output = {}
+						for first = 1, #points, lightmap.chunkSize do
+							-- set again for every chunk: other parts change them while we wait
+							for name, value in base.settings do
+								lightmap[name] = value
+							end
+							local last = math.min(first + lightmap.chunkSize - 1, #points)
+							job.points = table.move(points, first, last, 1, {})
+							job.normals = table.move(normals, first, last, 1, {})
+							local rayParams, overlap = lightmap.makeParams(job)
+							local results = lightmap.computeSamples(job, rayParams, overlap)
+							table.move(results, 1, last - first + 1, first, output)
+							task.wait()
+						end
+						return output
+					end,
+					stop = function() end,
+				}
+			end
+			task.wait()
+		end
+	end
+	print(`Lightmap: {#actors} parallel workers started`)
+
+	local idle = table.clone(actors)
+	local queue, head, tail, jobs = {}, 1, 0, {}
+	local nextId = 0
+
+	local function pump()
+		while #idle > 0 and head <= tail do
+			local job = queue[head]
+			queue[head] = nil
+			head += 1
+			local actor = table.remove(idle)
+			local entry = jobs[job.id]
+			entry.actor = actor
+			local sent, err = pcall(actor.SendMessage, actor, "Bake", job)
+			if not sent then -- give the worker back, or the bake waits forever
+				jobs[job.id] = nil
+				table.insert(idle, actor)
+				task.defer(entry.done, false, err)
+			end
+		end
+	end
+
+	reply.Event:Connect(function(id, ok, results)
+		local entry = jobs[id]
+		jobs[id] = nil
+		table.insert(idle, entry.actor)
+		pump()
+		entry.done(ok, results)
+	end)
+
+	local pool = {}
+
+	-- yields until every point has been lit
+	function pool.compute(base, points, normals)
+		local output, remaining, failure = {}, 0, nil
+		local thread = coroutine.running()
+		local waiting = false
+		for first = 1, #points, lightmap.chunkSize do
+			local last = math.min(first + lightmap.chunkSize - 1, #points)
+			local job = table.clone(base)
+			nextId += 1
+			job.id, job.reply = nextId, reply
+			job.points = table.move(points, first, last, 1, {})
+			job.normals = table.move(normals, first, last, 1, {})
+			remaining += 1
+			jobs[job.id] = {done = function(ok, results)
+				if ok then
+					table.move(results, 1, last - first + 1, first, output)
+				else
+					failure = results
+				end
+				remaining -= 1
+				if remaining == 0 and waiting then task.spawn(thread) end
+			end}
+			tail += 1
+			queue[tail] = job
+		end
+		pump()
+		if remaining > 0 then
+			waiting = true
+			coroutine.yield()
+		end
+		if failure then error(failure) end
+		return output
+	end
+
+	function pool.stop()
+		folder:Destroy()
+	end
+
+	return pool
+end
+
+function lightmap.renderParts(mainScript, parts, lightSources, renderScale, renderType, renderGlobalShadows)
+	local ignore = {}
+	for _, lightSource in pairs(lightSources) do
+		table.insert(ignore, lightSource.Parent)
+	end
+	-- characters move, so they must not be baked into the shadows
+	for _, item in workspace:GetDescendants() do
+		if item:IsA("Humanoid") then
+			table.insert(ignore, item.Parent)
+		end
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = ignore
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local lastYield = os.clock()
+	local function breathe()
+		if os.clock() - lastYield > 0.03 then
+			task.wait()
+			lastYield = os.clock()
+		end
+	end
+
+	sundir = Lighting:GetSunDirection() -- the clock may have changed since the last bake
+	local pool = startWorkers()
+	local settings = {}
+	for _, name in {"overlayStrength", "maxProbes", "giEnabled", "giBounces", "giSamples", "giDistance", "giStrength", "shadowDarkness", "shadowColor", "ambientColor", "ambientMultiplier", "giSkyFallback", "giRetries", "sunAngle", "sunSamples", "adaptiveSun"} do
+		settings[name] = lightmap[name]
+	end
+	if settings.sunAngle < 0 then
+		local sky = game:GetService("Lighting"):FindFirstChildOfClass("Sky")
+		settings.sunAngle = if sky then sky.SunAngularSize else 0.53 -- the real sun
+	end
+	local function compute(points, normals, coverPart, jobSettings, bounceOnly, cascade)
+		return pool.compute({
+			bounceOnly = bounceOnly, cascade = cascade,
+			settings = jobSettings or settings, ignore = ignore, lights = lightSources,
+			renderType = renderType, globalShadows = renderGlobalShadows, coverPart = coverPart,
+		}, points, normals)
+	end
+	-- optional: radiance cascades instead of per-point rays for the bounce light
+	local cascadeJob -- sent to the workers along with the points
+	if lightmap.radianceCascades and settings.giEnabled then
+		local ambient = settings.ambientColor
+		cascadeJob = {
+			id = os.clock(), lights = lightSources, sun = sundir.Unit, shadows = renderGlobalShadows,
+			sky = if settings.giSkyFallback then Vector3.new(ambient.R, ambient.G, ambient.B) * settings.ambientMultiplier else Vector3.zero,
+			strength = settings.giStrength, maxDistance = settings.giDistance,
+			levels = lightmap.cascadeLevels, spacing = lightmap.cascadeSpacing, firstLength = lightmap.cascadeLength,
+			detail = lightmap.cascadeDetail, bounces = settings.giBounces,
+		}
+		print("Lightmap: using radiance cascades for bounce light on blocks")
+	end
+
+	-- only a few editable objects may exist at once, or memory runs out
+	local imageSlots, meshSlots = 8, 1
+
+	-- bounce light is added afterwards, so shadows can use their own resolution
+	local directSettings = table.clone(settings)
+	directSettings.giEnabled = false
+
+	local function bakeFace(part, shape, faceName)
+		local across, along = decalExtent(shape, part.Size, faceName)
+		local least = if shape == "Block" then 2 else 8
+		local shadowScale = lightmap.shadowScale or 0
+		shadowScale = if shadowScale > 0 then math.max(shadowScale, 0.1) else renderScale
+
+		-- curved faces also sample a margin past their edges, so that the blur
+		-- sees the neighbouring face and no seam shows where two images meet
+		local margin = math.max(lightmap.blurPasses, 1) + 1
+		local padX = if shape == "Ball" or shape == "Block" then margin else 0
+		local padY = if shape == "Ball" or shape == "Block" or (shape == "Cylinder" and faceName ~= "Left" and faceName ~= "Right") then margin else 0
+
+		-- past the edge of a block, only sample where another part carries the surface
+		-- on. Points hanging in the air would bleed the wrong light onto the edge
+		local neighbours = OverlapParams.new()
+		neighbours.FilterType = Enum.RaycastFilterType.Exclude
+		neighbours.FilterDescendantsInstances = {part, table.unpack(ignore)}
+		local function continues(point)
+			for _, other in workspace:GetPartBoundsInRadius(point, 0.01, neighbours) do
+				if other.Transparency < 0.5 and insideShape(other, point) then return true end
+			end
+			return false
+		end
+
+		local function grid(scale)
+			local width = math.clamp(math.ceil(across / scale), least, 1024 - 2 * padX)
+			local height = math.clamp(math.ceil(along / scale), least, 1024 - 2 * padY)
+			local points, normals, pixelOf = {}, {}, {}
+			-- snap the sample grid to a world-space texel grid, so that
+			-- neighbouring parts baked at the same scale line up seamlessly
+			local snapU, snapV = 0, 0
+			if shape ~= "Ball" and shape ~= "Cylinder" and across > 0 and along > 0 then
+				local origin = surfacePoint(shape, part.Size, faceName, 0, 0)
+				if origin then
+					local tx, ty = across / width, along / height
+					local corner = part.CFrame * origin
+					local ru = part.CFrame:VectorToWorldSpace(DECAL_AXES[faceName][1]):Dot(corner)
+					local du = part.CFrame:VectorToWorldSpace(DECAL_AXES[faceName][2]):Dot(corner)
+					snapU = (math.floor(ru / tx + 0.5) * tx - ru) / across
+					snapV = (math.floor(du / ty + 0.5) * ty - du) / along
+				end
+			end
+			for y = -padY, height - 1 + padY do
+				for x = -padX, width - 1 + padX do
+					local position, normal = surfacePoint(shape, part.Size, faceName, (x + 0.5) / width + snapU, (y + 0.5) / height + snapV)
+					if position then
+						local point = part.CFrame * position
+						local direction = part.CFrame:VectorToWorldSpace(normal)
+						local outside = x < 0 or x >= width or y < 0 or y >= height
+						if shape ~= "Block" or not outside or continues(point - direction * 0.05) then
+							table.insert(points, point)
+							table.insert(normals, direction)
+							table.insert(pixelOf, (y + padY) * (width + 2 * padX) + x + padX)
+						end
+					end
+				end
+				breathe()
+			end
+			return width, height, points, normals, pixelOf, snapU, snapV
+		end
+
+		local width, height, points, normals, pixelOf, snapU, snapV = grid(shadowScale)
+		if #points == 0 then return end
+		local fullWidth, fullHeight = width + 2 * padX, height + 2 * padY
+		-- samples[i] = {r, g, b, a}, or nil where covered or off the shape
+		local samples = {}
+		local visible = false -- is any point on the face itself uncovered?
+		for i, sample in compute(points, normals, part, directSettings) do
+			if sample then
+				samples[pixelOf[i]] = sample
+				local x, y = pixelOf[i] % fullWidth - padX, pixelOf[i] // fullWidth - padY
+				if x >= 0 and x < width and y >= 0 and y < height then visible = true end
+			end
+		end
+		if not visible then return end -- the margin alone must not create a decal
+
+		if settings.giEnabled then
+			local giWidth, giHeight, giPoints, giNormals, giPixelOf = grid(renderScale)
+			local bounces = {}
+			local retryPoints, retryNormals, retryPixels = {}, {}, {}
+			-- same result format from either method: {r, g, b}, or false if unavailable
+			local function bounceLight(atPoints, atNormals)
+				return compute(atPoints, atNormals, part, nil, true, if shape == "Block" then cascadeJob else nil)
+			end
+			for i, bounce in bounceLight(giPoints, giNormals) do
+				if bounce then
+					bounces[giPixelOf[i]] = bounce
+				else
+					table.insert(retryPoints, giPoints[i])
+					table.insert(retryNormals, giNormals[i])
+					table.insert(retryPixels, giPixelOf[i])
+				end
+			end
+			-- recompute samples that failed: a buried or glitched point gets
+			-- another chance before inpainting smooths it over
+			for _ = 1, math.max(lightmap.giRetries, 0) do
+				if #retryPoints == 0 then break end
+				local nextPoints, nextNormals, nextPixels = {}, {}, {}
+				for i, bounce in bounceLight(retryPoints, retryNormals) do
+					if bounce then
+						bounces[retryPixels[i]] = bounce
+					else
+						table.insert(nextPoints, retryPoints[i])
+						table.insert(nextNormals, retryNormals[i])
+						table.insert(nextPixels, retryPixels[i])
+					end
+				end
+				retryPoints, retryNormals, retryPixels = nextPoints, nextNormals, nextPixels
+				breathe()
+			end
+			-- fill in bounce samples that never arrived (buried or off-shape
+			-- points) from their neighbours, so missing GI fades out smoothly
+			-- instead of leaving hard glitched patches
+			local gw, gh = giWidth + 2 * padX, giHeight + 2 * padY
+			for _ = 1, math.max(margin, 2) do
+				local filled = 0
+				local snapshot = table.clone(bounces)
+				for y = 0, gh - 1 do
+					for x = 0, gw - 1 do
+						if not snapshot[y * gw + x] then
+							local sum, count = Vector3.zero, 0
+							for dy = -1, 1 do
+								for dx = -1, 1 do
+									local nx, ny = x + dx, y + dy
+									local n = if nx >= 0 and nx < gw and ny >= 0 and ny < gh then snapshot[ny * gw + nx] else nil
+									if n then
+										sum += Vector3.new(n[1], n[2], n[3])
+										count += 1
+									end
+								end
+							end
+							if count > 0 then
+								bounces[y * gw + x] = {sum.X / count, sum.Y / count, sum.Z / count}
+								filled += 1
+							end
+						end
+					end
+				end
+				if filled == 0 then break end
+				breathe()
+			end
+			for pixel, sample in samples do
+				-- blend the four nearest bounce points
+				local px, py = pixel % fullWidth - padX, pixel // fullWidth - padY
+				local gx = (px + 0.5) / width * giWidth - 0.5
+				local gy = (py + 0.5) / height * giHeight - 0.5
+				local x0, y0 = math.floor(gx), math.floor(gy)
+				local sum, total = Vector3.zero, 0
+				for dy = 0, 1 do
+					for dx = 0, 1 do
+						local x = math.clamp(x0 + dx, -padX, giWidth - 1 + padX)
+						local y = math.clamp(y0 + dy, -padY, giHeight - 1 + padY)
+						local bounce = bounces[(y + padY) * (giWidth + 2 * padX) + x + padX]
+						local weight = (1 - math.abs(gx - x0 - dx)) * (1 - math.abs(gy - y0 - dy))
+						if bounce and weight > 0 then
+							sum += Vector3.new(bounce[1], bounce[2], bounce[3]) * weight
+							total += weight
+						end
+					end
+				end
+				if total > 0 then
+					local light = sum / total
+					local peak = math.max(light.X, light.Y, light.Z)
+					sample[5] += peak -- bounce light counts towards brightness too
+					local amount = math.min(peak, 1)
+					if amount > 0 then
+						local tint = light / peak
+						sample[1] += (tint.X - sample[1]) * amount
+						sample[2] += (tint.Y - sample[2]) * amount
+						sample[3] += (tint.Z - sample[3]) * amount
+						sample[4] = sample[4] * (1 - amount) + 0.1 * amount * settings.overlayStrength
+					end
+				end
+				breathe()
+			end
+		end
+		if next(samples) == nil then return end -- completely hidden face
+
+		-- blend bright points towards solid white
+		for _, sample in samples do
+			local white = math.clamp((sample[5] - lightmap.whiteStart) / (lightmap.whiteFull - lightmap.whiteStart), 0, 1)
+			for channel = 1, 4 do
+				sample[channel] += (1 - sample[channel]) * white
+			end
+		end
+
+		-- blur, which also fills empty pixels from their neighbours
+		for _ = 1, math.max(lightmap.blurPasses, 1) do
+			local result = {}
+			for y = 0, fullHeight - 1 do
+				for x = 0, fullWidth - 1 do
+					local r, g, b, a, total = 0, 0, 0, 0, 0
+					for dy = -1, 1 do
+						for dx = -1, 1 do
+							local nx, ny = x + dx, y + dy
+							local s = nx >= 0 and nx < fullWidth and ny >= 0 and ny < fullHeight and samples[ny * fullWidth + nx]
+							if s then
+								local w = (2 - math.abs(dx)) * (2 - math.abs(dy))
+								r += s[1] * w; g += s[2] * w; b += s[3] * w; a += s[4] * w
+								total += w
+							end
+						end
+					end
+					if total > 0 then
+						result[y * fullWidth + x] = {r / total, g / total, b / total, a / total}
+					end
+				end
+				breathe()
+			end
+			samples = result
+		end
+
+		-- pixels hidden inside another part are still empty: fill them outwards from this
+		-- part's own lit pixels, so that filtering never blends in a blank
+		local queue = {}
+		for i = 0, fullWidth * fullHeight - 1 do
+			if samples[i] then table.insert(queue, i) end
+		end
+		local head = 1
+		while head <= #queue do
+			local i = queue[head]
+			head += 1
+			local x, y = i % fullWidth, i // fullWidth
+			for _, step in {{1, 0}, {-1, 0}, {0, 1}, {0, -1}} do
+				local nx, ny = x + step[1], y + step[2]
+				local j = ny * fullWidth + nx
+				if nx >= 0 and nx < fullWidth and ny >= 0 and ny < fullHeight and not samples[j] then
+					samples[j] = samples[i]
+					table.insert(queue, j)
+				end
+			end
+			if head % 256 == 0 then breathe() end
+		end
+
+		-- keep a 1 pixel border for filtering to blend with the neighbour; the rest of
+		-- the margin was only needed by the blur
+		local borderX, borderY = math.min(padX, 1), math.min(padY, 1)
+		local outWidth, outHeight = width + 2 * borderX, height + 2 * borderY
+		local pixels = buffer.create(outWidth * outHeight * 4)
+		for y = 0, outHeight - 1 do
+			for x = 0, outWidth - 1 do
+				local s = samples[(y + padY - borderY) * fullWidth + x + padX - borderX]
+				if s then
+					for channel = 1, 4 do
+						buffer.writeu8(pixels, (y * outWidth + x) * 4 + channel - 1, math.floor(s[channel] * 255 + 0.5))
+					end
+				end
+			end
+		end
+
+		while imageSlots == 0 do task.wait() end
+		imageSlots -= 1
+		local image = AssetService:CreateEditableImage({Size = Vector2.new(outWidth, outHeight)})
+		if not image then
+			imageSlots += 1
+			warn("Lightmap: out of image memory, try a higher renderScale")
+			return
+		end
+		image:WritePixelsBuffer(Vector2.zero, Vector2.new(outWidth, outHeight), pixels)
+
+		local decal = Instance.new("Decal")
+		decal.Name = "Lightmap_Decal"
+		decal.Face = Enum.NormalId[faceName]
+		decal.ZIndex = 10
+		-- show only the inner part of the image on the face
+		decal.UVScale = Vector2.new(width / outWidth, height / outHeight)
+		-- the sample grid was snapped to world texels, so shift the image back by the
+		-- same amount (under half a pixel, which the border covers)
+		decal.UVOffset = Vector2.new((borderX - snapU * width) / outWidth, (borderY - snapV * height) / outHeight)
+		local ok, result, content = pcall(function()
+			return AssetService:CreateDataModelContentAsync(Content.fromObject(image))
+		end)
+		if ok and result == Enum.CreateContentResult.Success then
+			decal.TextureContent = content
+			image:Destroy()
+		else
+			decal.TextureContent = Content.fromObject(image)
+		end
+		imageSlots += 1
+		decal.Parent = part
+		table.insert(lightmap.baked, decal)
+	end
+
+	-- vertex colours multiply the surface colour, so solve for the factor
+	-- that gives the same result as the SurfaceGui overlay on blocks
+	local function shade(base, light, alpha)
+		return math.clamp(1 - alpha + light * alpha / math.max(base, 0.05), 0, 1)
+	end
+
+	local function bakeGeometry(part)
+		local triangles, mode = Geometry.get(part, lightmap.vertexSpacing)
+		if triangles then
+			triangles = Geometry.subdivide(triangles, lightmap.vertexSpacing, lightmap.maxTriangles)
+		end
+		if not triangles or #triangles == 0 then
+			warn(`Lightmap: skipped {part:GetFullName()} ({part.ClassName}), no readable surface`)
+			return false
+		end
+
+		local surface = part:FindFirstChildWhichIsA("SurfaceAppearance")
+		local dataMesh = part:FindFirstChildWhichIsA("DataModelMesh")
+		local texture = ""
+		if part:IsA("MeshPart") then
+			texture = part.TextureID
+		elseif dataMesh and dataMesh:IsA("SpecialMesh") then
+			texture = dataMesh.TextureId
+		end
+		-- the colour of a texture is unknown, so assume mid grey
+		local base = if texture ~= "" or surface then Color3.new(0.6, 0.6, 0.6) else part.Color
+
+		local keys, points, normals = {}, {}, {}
+		local function keyOf(position, normal)
+			return string.format("%.3f,%.3f,%.3f,%.2f,%.2f,%.2f", position.X, position.Y, position.Z, normal.X, normal.Y, normal.Z)
+		end
+		for _, tri in triangles do
+			for corner = 1, 3 do
+				local key = keyOf(tri.p[corner], tri.n[corner])
+				if not keys[key] then
+					table.insert(points, part.CFrame * tri.p[corner])
+					table.insert(normals, part.CFrame:VectorToWorldSpace(tri.n[corner]))
+					keys[key] = #points
+				end
+			end
+			breathe()
+		end
+		local samples = compute(points, normals, nil)
+
+		while meshSlots == 0 do task.wait() end
+		meshSlots -= 1
+		local mesh = AssetService:CreateEditableMesh()
+		if not mesh then
+			meshSlots += 1
+			warn("Lightmap: out of mesh memory, raise vertexSpacing")
+			return false
+		end
+
+		local cache = {}
+		local function vertex(position, normal)
+			local key = keyOf(position, normal)
+			local found = cache[key]
+			if found then return found end
+
+			local s = samples[keys[key]]
+			local color = Color3.new(shade(base.R, s[1], s[4]), shade(base.G, s[2], s[4]), shade(base.B, s[3], s[4]))
+			found = {mesh:AddVertex(position), mesh:AddNormal(normal), mesh:AddColor(color, 1)}
+			cache[key] = found
+			breathe()
+			return found
+		end
+
+		for _, tri in triangles do
+			local a, b, c = vertex(tri.p[1], tri.n[1]), vertex(tri.p[2], tri.n[2]), vertex(tri.p[3], tri.n[3])
+			local face = mesh:AddTriangle(a[1], b[1], c[1])
+			mesh:SetFaceNormals(face, {a[2], b[2], c[2]})
+			mesh:SetFaceColors(face, {a[3], b[3], c[3]})
+			mesh:SetFaceUVs(face, {mesh:AddUV(tri.uv[1]), mesh:AddUV(tri.uv[2]), mesh:AddUV(tri.uv[3])})
+		end
+
+		-- mesh vertices are already in the part's local space, and created mesh parts
+		-- keep their raw vertex coordinates, so the overlay lines up with the part as-is
+		-- freeze the finished mesh into a permanent copy, then release the editable
+		-- one. Destroying it without freezing would make the overlay disappear.
+		local ok, result, content = pcall(function()
+			return AssetService:CreateDataModelContentAsync(Content.fromObject(mesh))
+		end)
+		local frozen = ok and result == Enum.CreateContentResult.Success
+		if not frozen then
+			warn(`Lightmap: could not freeze {part.Name}, it stays in mesh memory: {result}`)
+			content = Content.fromObject(mesh)
+		end
+		local overlay = AssetService:CreateMeshPartAsync(content)
+		if frozen then mesh:Destroy() end
+		meshSlots += 1
+		overlay.Name = "Lightmap_Mesh"
+		overlay.CFrame = part.CFrame
+		overlay.Color = part.Color
+		overlay.Material = part.Material
+		overlay.MaterialVariant = part.MaterialVariant
+		overlay.Reflectance = part.Reflectance
+		overlay.Transparency = part.Transparency
+		overlay.CastShadow = part.CastShadow
+		overlay.DoubleSided = part:IsA("MeshPart") and part.DoubleSided
+		overlay.TextureID = texture
+		if surface then surface:Clone().Parent = overlay end
+		overlay.Anchored = part.Anchored
+		overlay.CanCollide = false
+		overlay.CanTouch = false
+		overlay.CanQuery = false -- must not affect later rays
+		overlay.Massless = true
+		if not part.Anchored then
+			local weld = Instance.new("WeldConstraint")
+			weld.Part0, weld.Part1 = part, overlay
+			weld.Parent = overlay
+		end
+		overlay.Parent = part
+		table.insert(lightmap.baked, overlay)
+
+		if mode == "replace" then
+			part.LocalTransparencyModifier = 1
+			table.insert(lightmap.hidden, part)
+		end
+		return true
+	end
+
+	-- a face bigger than the whole limit still bakes, but on its own
+	local inFlight = 0
+	local function bakeFaceWithinBudget(part, shape, faceName)
+		local across, along = decalExtent(shape, part.Size, faceName)
+		local shadowScale = lightmap.shadowScale or 0
+		local scale = if shadowScale > 0 then math.min(math.max(shadowScale, 0.1), renderScale) else renderScale
+		local margin = 2 * (math.max(lightmap.blurPasses, 1) + 1)
+		local cost = (math.min(math.ceil(across / scale), 1024) + margin) * (math.min(math.ceil(along / scale), 1024) + margin)
+		while inFlight > 0 and inFlight + cost > lightmap.maxPixelsAtOnce do task.wait() end
+		inFlight += cost
+		local ok, err = pcall(bakeFace, part, shape, faceName)
+		inFlight -= cost
+		if not ok then error(err, 0) end
+		breathe()
+	end
+
+	local running = 0
+	for index, part in ipairs(parts) do
+		if not table.find(ignore, part) then
+			while running >= 32 do task.wait() end
+			running += 1
+			task.spawn(function()
+				local ok, result = pcall(function()
+					local shape = shapeOf(part)
+					if shape and SHAPE_FACES[shape] then
+						for _, faceName in SHAPE_FACES[shape] do
+							bakeFaceWithinBudget(part, shape, faceName)
+						end
+						return true
+					end
+					return bakeGeometry(part)
+				end)
+				running -= 1
+				if not ok then
+					warn(`Lightmap: failed on {part:GetFullName()}: {result}`)
+				elseif result then
+					print(`Lightmap: baked {index}/{#parts} ({part.Name})`)
+				end
+			end)
+			breathe()
+		end
+	end
+	while running > 0 do task.wait() end
+	pool.stop()
+end
+
+function lightmap.removeAllLightmaps()
+	for _, canvas in pairs(lightmap.canvases) do
+		if canvas then canvas:Destroy() end
+	end
+	lightmap.canvases = {}
+	for _, overlay in lightmap.baked do
+		overlay:Destroy()
+	end
+	for _, part in lightmap.hidden do
+		part.LocalTransparencyModifier = 0
+	end
+	lightmap.baked, lightmap.hidden = {}, {}
+end
+
+
+
+
+--# Finalize
+return lightmap
+]]></ProtectedString>
+				<string name="ScriptGuid">{75D45838-6586-42E4-8E21-A1F652EBBD55}</string>
+				<BinaryString name="AttributesSerialize"></BinaryString>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">Lightmap</string>
+				<BinaryString name="SerializedOverrides"></BinaryString>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+			<Item class="ModuleScript" referent="RBXB632CBA735D047458413162F9620A318">
+				<Properties>
+					<Content name="LinkedSource"><null></null></Content>
+					<ProtectedString name="Source"><![CDATA[-- Turns any part into a list of triangles in the part's local space
+-- triangle = {p = {3 positions}, n = {3 normals}, uv = {3 UVs}}
+local AssetService = game:GetService("AssetService")
+
+local Geometry = {}
+
+local SEGMENTS = 32
+
+local function add(list, a, b, c, na, nb, nc, outward)
+	local cross = (b - a):Cross(c - a)
+	if cross.Magnitude < 1e-8 then return end
+	if not na then
+		local flat = cross.Unit
+		if flat:Dot(outward) < 0 then flat = -flat end
+		na, nb, nc = flat, flat, flat
+	end
+	-- keep the front side facing outwards
+	if cross:Dot(na + nb + nc) < 0 then
+		b, c, nb, nc = c, b, nc, nb
+	end
+	table.insert(list, {p = {a, b, c}, n = {na, nb, nc}, uv = {Vector2.zero, Vector2.zero, Vector2.zero}})
+end
+
+-- flat faces of a convex solid, given as corner loops
+local function polygons(faces, center)
+	local list = {}
+	for _, f in faces do
+		local middle = Vector3.zero
+		for _, v in f do middle += v end
+		middle /= #f
+		for i = 2, #f - 1 do
+			add(list, f[1], f[i], f[i + 1], nil, nil, nil, middle - center)
+		end
+	end
+	return list
+end
+
+local function box(size)
+	local h = size / 2
+	local function v(x, y, z) return Vector3.new(x * h.X, y * h.Y, z * h.Z) end
+	return polygons({
+		{v(-1,1,-1), v(1,1,-1), v(1,1,1), v(-1,1,1)},
+		{v(-1,-1,-1), v(1,-1,-1), v(1,-1,1), v(-1,-1,1)},
+		{v(1,-1,-1), v(1,1,-1), v(1,1,1), v(1,-1,1)},
+		{v(-1,-1,-1), v(-1,1,-1), v(-1,1,1), v(-1,-1,1)},
+		{v(-1,-1,-1), v(1,-1,-1), v(1,1,-1), v(-1,1,-1)},
+		{v(-1,-1,1), v(1,-1,1), v(1,1,1), v(-1,1,1)},
+	}, Vector3.zero)
+end
+
+local function wedge(size)
+	local h = size / 2
+	local function v(x, y, z) return Vector3.new(x * h.X, y * h.Y, z * h.Z) end
+	local a, b, c, d = v(-1,-1,-1), v(1,-1,-1), v(1,-1,1), v(-1,-1,1)
+	local e, f = v(-1,1,1), v(1,1,1)
+	return polygons({{a,b,c,d}, {d,c,f,e}, {a,b,f,e}, {a,d,e}, {b,c,f}}, v(0, -0.34, 0.34))
+end
+
+local function cornerWedge(size)
+	local h = size / 2
+	local function v(x, y, z) return Vector3.new(x * h.X, y * h.Y, z * h.Z) end
+	local a, b, c, d = v(-1,-1,-1), v(1,-1,-1), v(1,-1,1), v(-1,-1,1)
+	local top = v(1, 1, -1)
+	return polygons({{a,b,c,d}, {a,b,top}, {b,c,top}, {c,d,top}, {d,a,top}}, v(0.4, -0.5, -0.4))
+end
+
+local function ball(radii)
+	local list = {}
+	local rings = SEGMENTS / 2
+	local function point(i, j)
+		local theta, phi = math.pi * i / rings, 2 * math.pi * j / SEGMENTS
+		local unit = Vector3.new(math.sin(theta) * math.cos(phi), math.cos(theta), math.sin(theta) * math.sin(phi))
+		return unit * radii, (unit / radii).Unit
+	end
+	for i = 0, rings - 1 do
+		for j = 0, SEGMENTS - 1 do
+			local a, na = point(i, j)
+			local b, nb = point(i + 1, j)
+			local c, nc = point(i + 1, j + 1)
+			local d, nd = point(i, j + 1)
+			add(list, a, b, c, na, nb, nc)
+			add(list, a, c, d, na, nc, nd)
+		end
+	end
+	return list
+end
+
+-- axis = "X" for cylinder parts, "Y" for CylinderMesh
+local function cylinder(size, axis)
+	local list = {}
+	local function make(along, u, v)
+		return if axis == "X" then Vector3.new(along, u, v) else Vector3.new(u, along, v)
+	end
+	local half = (if axis == "X" then size.X else size.Y) / 2
+	local radius = (if axis == "X" then math.min(size.Y, size.Z) else math.min(size.X, size.Z)) / 2
+	local cap = make(1, 0, 0)
+	for j = 0, SEGMENTS - 1 do
+		local t0, t1 = 2 * math.pi * j / SEGMENTS, 2 * math.pi * (j + 1) / SEGMENTS
+		local c0, s0, c1, s1 = math.cos(t0), math.sin(t0), math.cos(t1), math.sin(t1)
+		local a, b = make(-half, c0 * radius, s0 * radius), make(half, c0 * radius, s0 * radius)
+		local c, d = make(half, c1 * radius, s1 * radius), make(-half, c1 * radius, s1 * radius)
+		local n0, n1 = make(0, c0, s0), make(0, c1, s1)
+		add(list, a, b, c, n0, n0, n1)
+		add(list, a, c, d, n0, n1, n1)
+		add(list, make(half, 0, 0), b, c, cap, cap, cap)
+		add(list, make(-half, 0, 0), a, d, -cap, -cap, -cap)
+	end
+	return list
+end
+
+local function safeUnit(v)
+	return if v.Magnitude > 1e-8 then v.Unit else Vector3.yAxis
+end
+
+-- reads an uploaded mesh. transform(position, center, extent) places it in part space
+local function readMesh(content, transform, normalScale)
+	local ok, mesh = pcall(function()
+		return AssetService:CreateEditableMeshAsync(content)
+	end)
+	if not ok or not mesh then
+		return {}
+	end
+
+	local list = {}
+	local runOk, err = pcall(function()
+		local low = Vector3.one * math.huge
+		local high = Vector3.one * -math.huge
+		local vertices = mesh:GetVertices()
+
+		for _, id in vertices do
+			local p = mesh:GetPosition(id)
+			low = low:Min(p)
+			high = high:Max(p)
+		end
+
+		local center = if #vertices > 0 then (low + high) * 0.5 else Vector3.zero
+		local extent = if #vertices > 0 then (high - low):Max(Vector3.one * 1e-6) else Vector3.one * 1e-6
+		local scale = normalScale(extent)
+
+		for _, face in mesh:GetFaces() do
+			local faceVerts = mesh:GetFaceVertices(face)
+			if #faceVerts < 3 then
+				continue
+			end
+
+			local faceNormals = mesh:GetFaceNormals(face)
+			local faceUVs = mesh:GetFaceUVs(face)
+
+			local positions = table.create(#faceVerts)
+			local normals = table.create(#faceVerts)
+			local uvs = table.create(#faceVerts)
+
+			for i, vid in faceVerts do
+				positions[i] = transform(mesh:GetPosition(vid), center, extent)
+
+				local nid = faceNormals and faceNormals[i]
+				local n = if nid then mesh:GetNormal(nid) else Vector3.yAxis
+				if typeof(scale) == "Vector3" then
+					local sx = if math.abs(scale.X) > 1e-6 then n.X / scale.X else n.X
+					local sy = if math.abs(scale.Y) > 1e-6 then n.Y / scale.Y else n.Y
+					local sz = if math.abs(scale.Z) > 1e-6 then n.Z / scale.Z else n.Z
+					n = Vector3.new(sx, sy, sz)
+				elseif type(scale) == "number" and math.abs(scale) > 1e-6 then
+					n = n / scale
+				end
+				normals[i] = safeUnit(n)
+
+				local uvid = faceUVs and faceUVs[i]
+				uvs[i] = if uvid then mesh:GetUV(uvid) else Vector2.zero
+			end
+
+			-- Fan-triangulate quads (or keep triangles as-is)
+			for i = 2, #faceVerts - 1 do
+				table.insert(list, {
+					p = { positions[1], positions[i], positions[i + 1] },
+					n = { normals[1], normals[i], normals[i + 1] },
+					uv = { uvs[1], uvs[i], uvs[i + 1] },
+				})
+			end
+		end
+	end)
+
+	mesh:Destroy()
+
+	if not runOk then
+		warn("readMesh failed:", err)
+		return {}
+	end
+
+	return list
+end
+
+-- for unions: fires rays at the part from all six sides and builds a thin shell on what they hit
+local function shell(part, step)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances = {part}
+
+	local list = {}
+	local axes = {"X", "Y", "Z"}
+	for axis = 1, 3 do
+		local main, ua, va = axes[axis], axes[axis % 3 + 1], axes[(axis + 1) % 3 + 1]
+		local function unit(name) return Vector3.FromAxis(Enum.Axis[name]) end
+		local nu = math.clamp(math.ceil(part.Size[ua] / step), 1, 64)
+		local nv = math.clamp(math.ceil(part.Size[va] / step), 1, 64)
+		local reach = part.Size[main] + 2
+		for _, side in {1, -1} do
+			local hits = {}
+			for i = 0, nu do
+				for j = 0, nv do
+					local u = (i / nu - 0.5) * (part.Size[ua] - 0.002)
+					local v = (j / nv - 0.5) * (part.Size[va] - 0.002)
+					local origin = unit(main) * side * (part.Size[main] / 2 + 1) + unit(ua) * u + unit(va) * v
+					local hit = workspace:Raycast(part.CFrame * origin, part.CFrame:VectorToWorldSpace(unit(main) * -side * reach), params)
+					if hit then
+						local n = part.CFrame:VectorToObjectSpace(hit.Normal)
+						-- each surface is taken only from the side it faces most
+						if n[main] * side >= math.max(math.abs(n[ua]), math.abs(n[va])) - 1e-4 then
+							hits[i * (nv + 1) + j] = {p = part.CFrame:PointToObjectSpace(hit.Position) + n * 0.02, n = n}
+						end
+					end
+				end
+			end
+			local limit = 2 * math.max(part.Size[ua] / nu, part.Size[va] / nv)
+			local function join(a, b, c)
+				if a and b and c and math.abs(a.p[main] - b.p[main]) < limit and math.abs(a.p[main] - c.p[main]) < limit and math.abs(b.p[main] - c.p[main]) < limit then
+					add(list, a.p, b.p, c.p, a.n, b.n, c.n)
+				end
+			end
+			for i = 0, nu - 1 do
+				for j = 0, nv - 1 do
+					local k = i * (nv + 1) + j
+					join(hits[k], hits[k + nv + 1], hits[k + nv + 2])
+					join(hits[k], hits[k + nv + 2], hits[k + 1])
+				end
+			end
+		end
+	end
+	return list
+end
+
+-- true for parts that can use the sharper per-pixel SurfaceGui lightmap
+function Geometry.isPlainBlock(part)
+	return part:IsA("Part") and part.Shape == Enum.PartType.Block and not part:FindFirstChildWhichIsA("DataModelMesh")
+end
+
+-- returns triangles, mode ("replace" hides the original, "shell" covers it)
+function Geometry.get(part, step)
+	local size = part.Size
+	local dataMesh = part:FindFirstChildWhichIsA("DataModelMesh")
+
+	if part:IsA("MeshPart") then
+		local list = readMesh(part.MeshContent, function(p, center, extent)
+			return (p - center) * (size / extent)
+		end, function(extent)
+			return (size / extent):Max(Vector3.one * 1e-6)
+		end)
+		return list, "replace"
+	elseif dataMesh then
+		local scale, offset = dataMesh.Scale, dataMesh.Offset
+		local list
+		if dataMesh:IsA("SpecialMesh") and dataMesh.MeshType == Enum.MeshType.FileMesh then
+			list = readMesh(Content.fromUri(dataMesh.MeshId), function(p)
+				return p * scale + offset
+			end, function()
+				return scale
+			end)
+			return list, "replace"
+		end
+		local kind = if dataMesh:IsA("SpecialMesh") then dataMesh.MeshType.Name elseif dataMesh:IsA("CylinderMesh") then "CylinderMesh" else "Brick"
+		local scaled = size * scale
+		if kind == "Sphere" then list = ball(scaled / 2)
+		elseif kind == "CylinderMesh" or kind == "Head" then list = cylinder(scaled, "Y")
+		elseif kind == "Cylinder" then list = cylinder(scaled, "X")
+		elseif kind == "Wedge" then list = wedge(scaled)
+		elseif kind == "CornerWedge" then list = cornerWedge(scaled)
+		else list = box(scaled) end
+		for _, tri in list do
+			for i = 1, 3 do tri.p[i] += offset end
+		end
+		return list, "replace"
+	elseif part:IsA("WedgePart") then
+		return wedge(size), "replace"
+	elseif part:IsA("CornerWedgePart") then
+		return cornerWedge(size), "replace"
+	elseif part:IsA("Part") then
+		local shape = part.Shape
+		if shape == Enum.PartType.Ball then return ball(Vector3.one * math.min(size.X, size.Y, size.Z) / 2), "replace" end
+		if shape == Enum.PartType.Cylinder then return cylinder(size, "X"), "replace" end
+		if shape == Enum.PartType.Wedge then return wedge(size), "replace" end
+		if shape == Enum.PartType.CornerWedge then return cornerWedge(size), "replace" end
+		return box(size), "replace"
+	elseif part:IsA("PartOperation") then
+		return shell(part, step), "shell"
+	end
+	return nil
+end
+
+-- splits long edges until none is longer than maxLength (neighbouring triangles stay matched)
+function Geometry.subdivide(list, maxLength, maxTriangles)
+	if #list > maxTriangles then return nil end
+	while true do
+		local result, stack = {}, table.clone(list)
+		while #stack > 0 and #result + #stack <= maxTriangles do
+			local tri = table.remove(stack)
+			local longest, edge = maxLength, nil
+			for i = 1, 3 do
+				local length = (tri.p[i % 3 + 1] - tri.p[i]).Magnitude
+				if length > longest then longest, edge = length, i end
+			end
+			if not edge then
+				table.insert(result, tri)
+				continue
+			end
+			local i, j, k = edge, edge % 3 + 1, (edge + 1) % 3 + 1
+			local p = (tri.p[i] + tri.p[j]) / 2
+			local sum = tri.n[i] + tri.n[j]
+			local n = if sum.Magnitude > 1e-4 then sum.Unit else tri.n[i]
+			local uv = (tri.uv[i] + tri.uv[j]) / 2
+			table.insert(stack, {p = {tri.p[i], p, tri.p[k]}, n = {tri.n[i], n, tri.n[k]}, uv = {tri.uv[i], uv, tri.uv[k]}})
+			table.insert(stack, {p = {p, tri.p[j], tri.p[k]}, n = {n, tri.n[j], tri.n[k]}, uv = {uv, tri.uv[j], tri.uv[k]}})
+		end
+		if #stack == 0 then return result end
+		maxLength *= 1.3 -- too dense for one mesh, try coarser
+	end
+end
+
+return Geometry
+]]></ProtectedString>
+					<string name="ScriptGuid">{9D307E67-DF0A-44F4-BC2C-9440B6A2688D}</string>
+					<BinaryString name="AttributesSerialize"></BinaryString>
+					<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+					<bool name="DefinesCapabilities">false</bool>
+					<string name="Name">Geometry</string>
+					<BinaryString name="SerializedOverrides"></BinaryString>
+					<int64 name="SourceAssetId">-1</int64>
+					<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+				</Properties>
+			</Item>
+			<Item class="Script" referent="RBX130C25C6F1A04FE080BC48138B0B2976">
+				<Properties>
+					<ProtectedString name="Source"><![CDATA[-- One lighting worker. The Lightmap module clones this into its own Actor.
+local actor = script:GetActor()
+if not actor then return end
+
+local module = script:WaitForChild("Module").Value
+local lightmap = require(module)
+
+actor:BindToMessage("Bake", function(job)
+	-- starts serial so the ray filters can be set up
+	local ok, results, overlap = pcall(lightmap.makeParams, job)
+	if ok then
+		task.desynchronize()
+		-- actors can share a Luau VM, and with it this module. Apply the settings
+		-- here, with no yield before the math, so another job can't swap them
+		for name, value in job.settings do
+			lightmap[name] = value
+		end
+		ok, results = pcall(lightmap.computeSamples, job, results, overlap)
+		task.synchronize()
+	end
+	job.reply:Fire(job.id, ok, results)
+end)
+
+actor:SetAttribute("Ready", true)
+]]></ProtectedString>
+					<bool name="Disabled">false</bool>
+					<Content name="LinkedSource"><null></null></Content>
+					<token name="RunContext">2</token>
+					<string name="ScriptGuid">{D3B01218-E651-4700-A0EB-E92ED02C33FA}</string>
+					<BinaryString name="AttributesSerialize"></BinaryString>
+					<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+					<bool name="DefinesCapabilities">false</bool>
+					<string name="Name">Worker</string>
+					<BinaryString name="SerializedOverrides"></BinaryString>
+					<int64 name="SourceAssetId">-1</int64>
+					<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+				</Properties>
+			</Item>
+			<Item class="ImageLabel" referent="RBX5227D38F482F45ED8F6C22CC126519B4">
+				<Properties>
+					<Color3 name="ImageColor3">
+						<R>1</R>
+						<G>1</G>
+						<B>1</B>
+					</Color3>
+					<Content name="ImageContent">
+						<uri>rbxasset://textures/ui/GuiImagePlaceholder.png</uri>
+					</Content>
+					<Vector2 name="ImageRectOffset">
+						<X>0</X>
+						<Y>0</Y>
+					</Vector2>
+					<Vector2 name="ImageRectSize">
+						<X>0</X>
+						<Y>0</Y>
+					</Vector2>
+					<float name="ImageTransparency">0</float>
+					<token name="ResampleMode">0</token>
+					<token name="ScaleType">1</token>
+					<Rect2D name="SliceCenter">
+						<min>
+							<X>0</X>
+							<Y>0</Y>
+						</min>
+						<max>
+							<X>0</X>
+							<Y>0</Y>
+						</max>
+					</Rect2D>
+					<float name="SliceScale">1</float>
+					<UDim2 name="TileSize">
+						<XS>1</XS>
+						<XO>0</XO>
+						<YS>1</YS>
+						<YO>0</YO>
+					</UDim2>
+					<bool name="Active">false</bool>
+					<Vector2 name="AnchorPoint">
+						<X>0</X>
+						<Y>0</Y>
+					</Vector2>
+					<token name="AutomaticSize">0</token>
+					<Color3 name="BackgroundColor3">
+						<R>1</R>
+						<G>1</G>
+						<B>1</B>
+					</Color3>
+					<float name="BackgroundTransparency">1</float>
+					<Color3 name="BorderColor3">
+						<R>0.105882362</R>
+						<G>0.164705887</G>
+						<B>0.207843155</B>
+					</Color3>
+					<token name="BorderMode">0</token>
+					<int name="BorderSizePixel">0</int>
+					<bool name="ClipsDescendants">false</bool>
+					<bool name="Draggable">false</bool>
+					<bool name="Interactable">true</bool>
+					<int name="LayoutOrder">0</int>
+					<Ref name="NextSelectionDown">null</Ref>
+					<Ref name="NextSelectionLeft">null</Ref>
+					<Ref name="NextSelectionRight">null</Ref>
+					<Ref name="NextSelectionUp">null</Ref>
+					<UDim2 name="Position">
+						<XS>0</XS>
+						<XO>0</XO>
+						<YS>0</YS>
+						<YO>0</YO>
+					</UDim2>
+					<float name="Rotation">0</float>
+					<bool name="Selectable">false</bool>
+					<Ref name="SelectionImageObject">null</Ref>
+					<int name="SelectionOrder">0</int>
+					<token name="Sink">0</token>
+					<UDim2 name="Size">
+						<XS>0</XS>
+						<XO>100</XO>
+						<YS>0</YS>
+						<YO>100</YO>
+					</UDim2>
+					<token name="SizeConstraint">0</token>
+					<bool name="Visible">true</bool>
+					<int name="ZIndex">1</int>
+					<bool name="AutoLocalize">true</bool>
+					<Ref name="RootLocalizationTable">null</Ref>
+					<token name="SelectionBehaviorDown">0</token>
+					<token name="SelectionBehaviorLeft">0</token>
+					<token name="SelectionBehaviorRight">0</token>
+					<token name="SelectionBehaviorUp">0</token>
+					<bool name="SelectionGroup">false</bool>
+					<BinaryString name="AttributesSerialize"></BinaryString>
+					<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+					<bool name="DefinesCapabilities">false</bool>
+					<string name="Name">Lightmap_Quad</string>
+					<BinaryString name="SerializedOverrides"></BinaryString>
+					<int64 name="SourceAssetId">-1</int64>
+					<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+				</Properties>
+			</Item>
+			<Item class="SurfaceGui" referent="RBX87DBE96CD62F4040A28228D7C8272492">
+				<Properties>
+					<bool name="AlwaysOnTop">false</bool>
+					<float name="Brightness">1</float>
+					<Vector2 name="CanvasSize">
+						<X>800</X>
+						<Y>600</Y>
+					</Vector2>
+					<bool name="ClipsDescendants">true</bool>
+					<float name="LightInfluence">0</float>
+					<float name="MaxDistance">0</float>
+					<float name="PixelsPerStud">50</float>
+					<token name="SizingMode">1</token>
+					<float name="ToolPunchThroughDistance">0</float>
+					<float name="ZOffset">0</float>
+					<bool name="Active">true</bool>
+					<Ref name="Adornee">null</Ref>
+					<token name="Face">1</token>
+					<bool name="Enabled">true</bool>
+					<token name="InputSinkEnabled">0</token>
+					<bool name="ResetOnSpawn">true</bool>
+					<token name="ZIndexBehavior">1</token>
+					<bool name="AutoLocalize">true</bool>
+					<Ref name="RootLocalizationTable">null</Ref>
+					<token name="SelectionBehaviorDown">0</token>
+					<token name="SelectionBehaviorLeft">0</token>
+					<token name="SelectionBehaviorRight">0</token>
+					<token name="SelectionBehaviorUp">0</token>
+					<bool name="SelectionGroup">false</bool>
+					<BinaryString name="AttributesSerialize"></BinaryString>
+					<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+					<bool name="DefinesCapabilities">false</bool>
+					<string name="Name">Lightmap_Canvas</string>
+					<BinaryString name="SerializedOverrides"></BinaryString>
+					<int64 name="SourceAssetId">-1</int64>
+					<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+				</Properties>
+			</Item>
+			<Item class="ModuleScript" referent="RBX67F1255598D042BDA7D37C8809585899">
+				<Properties>
+					<Content name="LinkedSource"><null></null></Content>
+					<ProtectedString name="Source"><![CDATA[-- Radiance cascades for baked bounce light on flat faces.
+-- Probes sit on a world-aligned grid per plane and are made only when needed, then
+-- cached, so coplanar neighbouring parts read exactly the same probes.
+-- Each level up: 2x probe spacing, 4x directions, 4x ray length.
+
+local Cascades = {}
+Cascades.__index = Cascades
+
+-- options: params, lights, sun, shadows, sky (Vector3), strength, maxDistance,
+-- levels, spacing (studs between the closest probes), firstLength (level 0 ray length), bounces
+function Cascades.new(options)
+	options.levels = options.levels or 3
+	options.spacing = options.spacing or 0.5
+	options.firstLength = options.firstLength or 1
+	options.detail = options.detail or 1 -- level 0 casts 8 * detail^2 rays per probe
+	return setmetatable({options = options, planes = {}}, Cascades)
+end
+
+-- sun and point lights arriving straight at whatever a ray hit
+function Cascades:directLight(hit, position)
+	local o = self.options
+	local light = Vector3.zero
+	local facing = hit.Normal:Dot(o.sun)
+	if o.shadows and facing > 0 and not workspace:Raycast(position, o.sun * 200, o.params) then
+		light += Vector3.one * facing
+	end
+	for _, source in o.lights do
+		local offset = source.Parent.Position - position
+		local distance = offset.Magnitude
+		if distance > 0 and distance < source.Range and not workspace:Raycast(position, offset, o.params) then
+			local strength = source.Brightness * math.max(hit.Normal:Dot(offset.Unit), 0) * (1 - distance / source.Range)
+			light += Vector3.new(source.Color.R, source.Color.G, source.Color.B) * strength
+		end
+	end
+	return light
+end
+
+-- cosine-weighted direction around a normal; a and b run from 0 to 1
+local function hemisphereDirection(normal, a, b)
+	local helper = math.abs(normal.Y) < 0.99 and Vector3.yAxis or Vector3.xAxis
+	local tangent = helper:Cross(normal).Unit
+	local bitangent = normal:Cross(tangent)
+	local r = math.sqrt(a)
+	local theta = b * 2 * math.pi
+	return tangent * (r * math.cos(theta)) + bitangent * (r * math.sin(theta)) + normal * math.sqrt(1 - a)
+end
+
+-- light leaving whatever a ray hit, tinted by the part. With more than one bounce
+-- it follows the path on; seed picks the directions, the same way for every probe
+function Cascades:hitLight(hit, seed)
+	local o = self.options
+	local bounces = math.max(o.bounces or 1, 1)
+	local total, carried = Vector3.zero, Vector3.one
+
+	for depth = 1, bounces do
+		local position = hit.Position + hit.Normal * 0.02
+		local color = hit.Instance.Color
+		carried *= Vector3.new(color.R, color.G, color.B)
+		total += carried * self:directLight(hit, position)
+		if depth == bounces then break end
+
+		local direction = hemisphereDirection(hit.Normal, (seed * 0.7548776662 + depth * 0.5698402910) % 1, (seed * 0.5698402910 + depth * 0.7548776662) % 1)
+		hit = workspace:Raycast(position, direction * o.maxDistance, o.params)
+		if not hit then
+			total += carried * o.sky
+			break
+		end
+	end
+	return total
+end
+
+-- a probe inside a solid part would only see darkness
+local function buried(position)
+	for _, part in workspace:GetPartBoundsInRadius(position, 0.01) do
+		if (part:IsA("WedgePart") or (part:IsA("Part") and part.Shape == Enum.PartType.Block))
+			and part.Transparency < 0.5 and not part:FindFirstChildWhichIsA("DataModelMesh") then
+			local p, h = part.CFrame:PointToObjectSpace(position), part.Size / 2
+			if math.abs(p.X) < h.X and math.abs(p.Y) < h.Y and math.abs(p.Z) < h.Z
+				and (not part:IsA("WedgePart") or p.Y / h.Y < p.Z / h.Z) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- probes of one level around (a, b) on the plane that are visible from position
+function Cascades:neighbours(plane, level, a, b, position)
+	local spacing = self.options.spacing * 2 ^ level
+	local x, y = a / spacing - 0.5, b / spacing - 0.5
+	local x0, y0 = math.floor(x), math.floor(y)
+	local found, total = {}, 0
+	for dx = 0, 1 do
+		for dy = 0, 1 do
+			local weight = (1 - math.abs(x - x0 - dx)) * (1 - math.abs(y - y0 - dy))
+			if weight <= 0 then continue end
+			local probe = self:probe(plane, level, x0 + dx, y0 + dy)
+			-- the visibility test stops light leaking through walls
+			if probe and not workspace:Raycast(position, probe.position - position, self.options.params) then
+				table.insert(found, {probe, weight})
+				total += weight
+			end
+		end
+	end
+	return found, total
+end
+
+-- never yields, so parts baking at the same time can share the cache safely
+function Cascades:probe(plane, level, i, j)
+	local key = `{level},{i},{j}`
+	local cached = plane.probes[key]
+	if cached ~= nil then return cached end
+
+	local o = self.options
+	local u, v, n = plane.u, plane.v, plane.normal
+	local spacing = o.spacing * 2 ^ level
+	local a, b = (i + 0.5) * spacing, (j + 0.5) * spacing
+	local position = u * a + v * b + n * plane.height
+	if buried(position) then
+		plane.probes[key] = false
+		return false
+	end
+
+	local top = level == o.levels - 1
+	local rings, sectors = 2 * o.detail * 2 ^ level, 4 * o.detail * 2 ^ level
+	local near = math.min(o.firstLength * (4 ^ level - 1) / 3, o.maxDistance)
+	local far = if top then o.maxDistance else math.min(o.firstLength * (4 ^ (level + 1) - 1) / 3, o.maxDistance)
+	local parents, total
+	if not top then
+		parents, total = self:neighbours(plane, level + 1, a, b, position)
+	end
+
+	local radiance = table.create(rings * sectors, Vector3.zero)
+	local all = Vector3.zero
+	for ring = 0, rings - 1 do
+		for sector = 0, sectors - 1 do
+			-- equal cells in this mapping carry equal cosine-weighted light
+			local s = (ring + 0.5) / rings
+			local phi = 2 * math.pi * (sector + 0.5) / sectors
+			local direction = u * (math.sqrt(s) * math.cos(phi)) + v * (math.sqrt(s) * math.sin(phi)) + n * math.sqrt(1 - s)
+			local hit = if far > near then workspace:Raycast(position + direction * near, direction * (far - near), o.params) else nil
+			local value = Vector3.zero
+			if hit then
+				value = self:hitLight(hit, ring * sectors + sector + 1)
+			elseif top or total == 0 then
+				value = o.sky
+			else
+				-- carry on with the 4 finer directions of the level above
+				for _, parent in parents do
+					local sum = Vector3.zero
+					for x = 0, 1 do
+						for y = 0, 1 do
+							sum += parent[1].radiance[(ring * 2 + x) * sectors * 2 + sector * 2 + y + 1]
+						end
+					end
+					value += sum * (parent[2] / total / 4)
+				end
+			end
+			radiance[ring * sectors + sector + 1] = value
+			all += value
+		end
+	end
+
+	local probe = {position = position, radiance = radiance, light = all / #radiance}
+	plane.probes[key] = probe
+	self.count = (self.count or 0) + 1
+	return probe
+end
+
+-- bounce light arriving at a point on a flat face, or nil if no probe can see it
+function Cascades:sample(point, normal)
+	local n = normal.Unit
+	local height = n:Dot(point) + 0.05 -- probes float just above the surface
+	local key = string.format("%.2f,%.2f,%.2f,%.2f", n.X, n.Y, n.Z, height)
+	local plane = self.planes[key]
+	if not plane then
+		local helper = math.abs(n.Y) < 0.99 and Vector3.yAxis or Vector3.xAxis
+		local u = helper:Cross(n).Unit
+		plane = {u = u, v = n:Cross(u), normal = n, height = height, probes = {}}
+		self.planes[key] = plane
+	end
+
+	local position = point + n * 0.05
+	local found, total = self:neighbours(plane, 0, plane.u:Dot(position), plane.v:Dot(position), position)
+	if total == 0 then return nil end
+	local sum = Vector3.zero
+	for _, entry in found do
+		sum += entry[1].light * entry[2]
+	end
+	return sum / total * self.options.strength
+end
+
+return Cascades
+]]></ProtectedString>
+					<string name="ScriptGuid">{29A1037B-16DE-4892-AEC4-AE4B19C1A2D5}</string>
+					<BinaryString name="AttributesSerialize"></BinaryString>
+					<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+					<bool name="DefinesCapabilities">false</bool>
+					<string name="Name">Cascades</string>
+					<BinaryString name="SerializedOverrides"></BinaryString>
+					<int64 name="SourceAssetId">-1</int64>
+					<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+				</Properties>
+			</Item>
+		</Item>
+		<Item class="ModuleScript" referent="RBX97D4C42AACAB41D285F79BA039484F4D">
+			<Properties>
+				<Content name="LinkedSource"><null></null></Content>
+				<ProtectedString name="Source"><![CDATA[return function()
+-- Saves the selected baked textures, or all of them if nothing is selected. Uploads real assets.
+local LIMIT = 32 -- atlases uploaded per run
+local SIZE = 1024
+local PAD = 4 -- edge pixels repeated around each image, so seams don't show at a distance
+
+local AssetService = game:GetService("AssetService")
+
+local labels, seen = {}, {}
+local roots = game:GetService("Selection"):Get()
+if #roots == 0 then roots = {workspace} end
+for _, root in roots do
+	local items = root:GetDescendants()
+	table.insert(items, root)
+	for _, item in items do
+		local isLabel = item:IsA("ImageLabel") and item.Parent ~= nil and item.Parent.Name == "Lightmap_Canvas"
+		local isDecal = item:IsA("Decal") and item.Name == "Lightmap_Decal"
+		if not seen[item] and (isLabel or isDecal) then
+			local source = (if isDecal then item.TextureContent else item.ImageContent).SourceType
+			if source ~= Enum.ContentSourceType.Uri and source ~= Enum.ContentSourceType.None then
+				table.insert(labels, item)
+			end
+		end
+		seen[item] = true
+	end
+end
+print(`{#labels} unsaved image(s) selected`)
+
+local atlas, placed, x, y, rowHeight, uploads
+uploads = 0
+
+local function start()
+	atlas = assert(AssetService:CreateEditableImage({Size = Vector2.new(SIZE, SIZE)}), "out of image memory")
+	placed, x, y, rowHeight = {}, 0, 0, 0
+end
+
+local function finish()
+	if #placed == 0 then return end
+	local result, id = AssetService:CreateAssetAsync(atlas, Enum.AssetType.Image,
+		{Name = "Lightmap atlas", Description = "Baked lighting"})
+	assert(result == Enum.CreateAssetResult.Success, `upload failed: {result} {id}`)
+	print(`atlas {id} holds {#placed} image(s)`)
+	for _, entry in placed do
+		if entry.label:IsA("Decal") then
+			-- decals crop with UVs, as fractions of the atlas. The baker already crops
+			-- the seam margin on balls and cylinders, so keep that crop inside the tile
+			local scale, offset = entry.label.UVScale, entry.label.UVOffset
+			entry.label.TextureContent = Content.fromAssetId(id)
+			entry.label.UVScale = scale * entry.size / SIZE
+			entry.label.UVOffset = (entry.offset + offset * entry.size) / SIZE
+		else
+			entry.label.ImageContent = Content.fromAssetId(id)
+			entry.label.ImageRectOffset = entry.offset
+			entry.label.ImageRectSize = entry.size
+		end
+		entry.label:SetAttribute("BakeAssetId", id)
+	end
+	uploads += 1
+	atlas:Destroy()
+end
+
+local ok, err = pcall(function()
+	start()
+	for _, label in labels do
+		local image = AssetService:CreateEditableImageAsync(
+			if label:IsA("Decal") then label.TextureContent else label.ImageContent)
+		local size = image.Size
+		-- less padding on a side that nearly fills the atlas, so it still fits
+		local padX = math.clamp((SIZE - size.X) // 2, 0, PAD)
+		local padY = math.clamp((SIZE - size.Y) // 2, 0, PAD)
+		local w, h = size.X + 2 * padX, size.Y + 2 * padY
+
+		if size.X > SIZE or size.Y > SIZE then
+			warn(`too big for the atlas, skipped: {label:GetFullName()}`)
+			image:Destroy()
+			continue
+		end
+		if x + w > SIZE then
+			x, y, rowHeight = 0, y + rowHeight, 0
+		end
+		if y + h > SIZE then
+			finish()
+			if uploads >= LIMIT then
+				image:Destroy()
+				return
+			end
+			start()
+		end
+
+		local pixels = image:ReadPixelsBuffer(Vector2.zero, size)
+		-- copy the image into the middle and repeat its edge pixels outwards
+		local padded = buffer.create(w * h * 4)
+		for row = 0, h - 1 do
+			local first = math.clamp(row - padY, 0, size.Y - 1) * size.X * 4
+			local last = first + (size.X - 1) * 4
+			buffer.copy(padded, (row * w + padX) * 4, pixels, first, size.X * 4)
+			for i = 0, padX - 1 do
+				buffer.copy(padded, (row * w + i) * 4, pixels, first, 4)
+				buffer.copy(padded, (row * w + padX + size.X + i) * 4, pixels, last, 4)
+			end
+		end
+		atlas:WritePixelsBuffer(Vector2.new(x, y), Vector2.new(w, h), padded)
+		image:Destroy()
+
+		table.insert(placed, {label = label, offset = Vector2.new(x + padX, y + padY), size = size})
+		x += w
+		rowHeight = math.max(rowHeight, h)
+	end
+	finish()
+end)
+
+if not ok then warn(err) end
+print(`Uploaded {uploads} atlas(es). Run again for any remaining images, then save your place.`)
+end
+]]></ProtectedString>
+				<string name="ScriptGuid">{0C004E01-D5AE-48DD-B9BA-1C7BD6C6D8A5}</string>
+				<BinaryString name="AttributesSerialize"></BinaryString>
+				<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+				<bool name="DefinesCapabilities">false</bool>
+				<string name="Name">SaveAtlas</string>
+				<BinaryString name="SerializedOverrides"></BinaryString>
+				<int64 name="SourceAssetId">-1</int64>
+				<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+			</Properties>
+		</Item>
+	</Item>
+	<SharedStrings>
+		<SharedString md5="yuZpQdnvvUBOTYh1jqZ2cA=="></SharedString>
+	</SharedStrings>
+</roblox>
